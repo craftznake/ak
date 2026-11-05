@@ -26,6 +26,7 @@ This is intentionally a **small Firstmate-inspired workflow**. It keeps the part
 - `docs/onboarding.md` - setup on this machine, other machines, and per repo
 - `extensions/pi/ak-phase-status.ts` - Pi extension that renders the current role/phase in the primary session
 - `.agents/skills/lavish/` - local Lavish skill prompt
+- `.agents/skills/obsidian/` - read/search/create/update Obsidian notes via the `obsidian` CLI
 
 ## Install
 
@@ -42,7 +43,7 @@ The script:
 - symlinks `ak` to `~/.local/ak`
 - adds an idempotent `~/.local/bin` PATH block to the active shell's startup file when that file is writable
 - creates or updates an opencode config so it includes this repo's `opencode.md` in `instructions`
-- symlinks the local Lavish skill into `~/.claude/skills/lavish`
+- symlinks every skill in `.agents/skills/` into `~/.claude/skills/` and `~/.pi/agent/skills/`
 
 Existing non-symlink install targets are moved to `*.agent-kit-backup.*` before the symlink is installed.
 

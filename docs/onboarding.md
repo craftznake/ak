@@ -25,7 +25,7 @@ What `install.sh` does:
 - symlinks `ak` to `~/.local/ak`
 - adds an idempotent `~/.local/bin` PATH block to the active shell's startup file when that file is writable
 - creates or updates an opencode config so it includes this repo's `opencode.md` in `instructions`
-- symlinks the local Lavish skill into `~/.claude/skills/lavish`
+- symlinks every skill in `.agents/skills/` (lavish, obsidian, ...) into `~/.claude/skills/` and `~/.pi/agent/skills/`
 
 Existing non-symlink install targets are moved to `*.agent-kit-backup.*` before the symlink is installed.
 

@@ -81,7 +81,7 @@ esac'
     esac
 }
 
-mkdir -p "$HOME/.config/opencode" "$HOME/.claude/skills" "$HOME/.pi/agent/extensions" "$local_bin"
+mkdir -p "$HOME/.config/opencode" "$HOME/.claude/skills" "$HOME/.pi/agent/extensions" "$HOME/.pi/agent/skills" "$local_bin"
 
 install_symlink "$repo_dir/claude.md" "$HOME/.claude/CLAUDE.md"
 install_symlink "$repo_dir/shared.md" "$HOME/.claude/shared.md"
@@ -110,9 +110,13 @@ fi
 install_symlink "$repo_dir/bin/ak" "$local_bin/ak"
 ensure_path_in_shell "$local_bin"
 
-if [ -d "$repo_dir/.agents/skills/lavish" ]; then
-    install_symlink "$repo_dir/.agents/skills/lavish" "$HOME/.claude/skills/lavish"
-fi
+for skill_dir in "$repo_dir"/.agents/skills/*/; do
+    [ -f "$skill_dir/SKILL.md" ] || continue
+    skill_dir=${skill_dir%/}
+    skill_name=${skill_dir##*/}
+    install_symlink "$skill_dir" "$HOME/.claude/skills/$skill_name"
+    install_symlink "$skill_dir" "$HOME/.pi/agent/skills/$skill_name"
+done
 
 opencode_config="$HOME/.config/opencode/opencode.json"
 opencode_instruction="$repo_dir/opencode.md"

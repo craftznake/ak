@@ -113,9 +113,20 @@ ak_transport() {
                 command rex "$@"
             fi
         }
+        # Rex resolves a block only inside the session it belongs to, so a target
+        # carries its session as session@block (see docs/ak.md). A bare target
+        # keeps the caller's own session.
+        rs() {
+            case $1 in *@*) r_sess=${1%%@*} r_tgt=${1#*@} ;; *) r_sess= r_tgt=$1 ;; esac
+        }
         case "$verb" in
         state)
-            out=$(r block call -b "$1" program_status 2>/dev/null) || return 1
+            rs "$1"
+            if [ -n "$r_sess" ]; then
+                out=$(r block call -b "$r_tgt" -s "$r_sess" program_status 2>/dev/null) || return 1
+            else
+                out=$(r block call -b "$r_tgt" program_status 2>/dev/null) || return 1
+            fi
             st=$(printf '%s' "$out" | jq -r '(.records // [])[0] as $s
                 | if $s == null or ($s.app // "") == "" then "!"
                   else [($s.app), ($s.state // "unknown")] | join(" ") end' 2>/dev/null) || st=
@@ -124,8 +135,14 @@ ak_transport() {
             ;;
         send)
             # rex send writes text without submitting; the key press is the turn.
-            printf '%s' "$2" | r send -b "$1" >/dev/null 2>&1 || return 1
-            r send-key -b "$1" enter >/dev/null 2>&1
+            rs "$1"
+            if [ -n "$r_sess" ]; then
+                printf '%s' "$2" | r send -b "$r_tgt" -s "$r_sess" >/dev/null 2>&1 || return 1
+                r send-key -b "$r_tgt" -s "$r_sess" enter >/dev/null 2>&1
+            else
+                printf '%s' "$2" | r send -b "$r_tgt" >/dev/null 2>&1 || return 1
+                r send-key -b "$r_tgt" enter >/dev/null 2>&1
+            fi
             ;;
         spawn)
             name=$1 cwd=$2
@@ -139,7 +156,8 @@ ak_transport() {
                 { printf '%s\n' "$out" >&2; return 1; }
             addr=$(printf '%s' "$out" | jq -r '(.block_ids // [])[0] // empty' 2>/dev/null) || addr=
             [ -n "$addr" ] || { printf 'no block id in: %s\n' "$out" >&2; return 1; }
-            printf '%s\n' "$addr"
+            # Carry the session: the block is unaddressable without it.
+            printf '%s@%s\n' "$session" "$addr"
             ;;
         *) printf 'unknown transport verb: %s\n' "$verb" >&2; return 1 ;;
         esac
@@ -159,6 +177,13 @@ ak_push() {
     if [ "${AK_TRANSPORT:-}" = none ]; then return 13; fi
     before=$(ak_transport state "$target") || return 10
     ak_transport send "$target" "$text" || return 11
+    # An agent already mid-turn cannot change state to prove anything: it has no
+    # idle->working edge left to cross, and the text is queued behind the current
+    # turn. Typing succeeded and the target was proven live, so that is delivered.
+    # Waiting here only manufactures a false "unconfirmed" against a busy primary.
+    case $before in
+    *" working"*) return 0 ;;
+    esac
     # Confirm after the push: the agent changing its own state is the evidence.
     # Bounded, and it runs once per push - it does not watch for work.
     i=0
@@ -215,7 +240,11 @@ cmd_primary() {
     done
     mkdir -p "$root/.ak"
     printf '%s\n' "$target" >"$root/.ak/primary.$$" && mv "$root/.ak/primary.$$" "$root/.ak/primary"
-    printf 'primary bound: %s\n' "$target"
+    # The transport is part of the binding, not of the shell that set it: a crew
+    # probing the primary from another terminal server environment must push and
+    # probe with the same driver the target actually lives on.
+    printf '%s\n' "${AK_TRANSPORT:-hc}" >"$root/.ak/transport.$$" && mv "$root/.ak/transport.$$" "$root/.ak/transport"
+    printf 'primary bound: %s (transport: %s)\n' "$target" "${AK_TRANSPORT:-hc}"
 }
 
 cmd_spawn() {
@@ -278,6 +307,8 @@ EOF
         die "spawn failed for $name; worktree left at $wt"
     }
     ak_meta_set "$cdir/meta" target "$target"
+    # Recorded so the crew's own `ak done` pushes with the same transport.
+    ak_meta_set "$cdir/meta" transport "${AK_TRANSPORT:-hc}"
     ak_log "$cdir" spawned "target=$target"
 
     # Bounded readiness check of the process just started: the spawn handshake.
@@ -484,6 +515,23 @@ cmd_read() {
 [ $# -gt 0 ] || { usage; exit 0; }
 cmd=$1
 shift
+
+# A crew pushes with the transport its spawner used, not with whatever happens to
+# be in this shell: an agent's environment comes from the terminal server, so an
+# AK_TRANSPORT exported where `ak spawn` ran never arrives inside the crew. Left
+# unset, a Rex crew would probe with the hc transport, fail to see its own
+# primary, and report the wake undelivered.
+if [ -z "${AK_TRANSPORT:-}" ]; then
+    _crew=$(ak_crew_name 2>/dev/null || true)
+    if [ -n "$_crew" ]; then
+        _t=$(ak_field "$(ak_root)/.ak/crew/$_crew/meta" transport)
+        if [ -n "$_t" ]; then AK_TRANSPORT=$_t; export AK_TRANSPORT; fi
+    fi
+fi
+if [ -z "${AK_TRANSPORT:-}" ]; then
+    _t=$(head -n 1 "$(ak_root)/.ak/transport" 2>/dev/null || true)
+    if [ -n "$_t" ]; then AK_TRANSPORT=$_t; export AK_TRANSPORT; fi
+fi
 case $cmd in
 primary) cmd_primary "$@" ;;
 spawn) cmd_spawn "$@" ;;
