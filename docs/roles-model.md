@@ -28,12 +28,14 @@ The marker is written by `ak crew-spawn` into the crew's isolated worktree, so a
 role=worker
 slug=<crew slug>
 primary_repo=<absolute path to the primary repo>
-primary_session=<backend session, e.g. default>
-primary_target=<backend target/pane of the primary>
+primary_session=<backend session, e.g. default; empty under hc>
+primary_target=<backend target of the primary, e.g. w0:p4, block:<uuid>, t7>
+primary_backend=<rex|hc|herdr>
+primary_endpoint=<backend endpoint when it has one, else empty>
 created_at=<UTC timestamp>
 ```
 
-These let a worker find and wake the primary from its own cwd without knowing anything else.
+These let a worker find and wake the primary from its own cwd without knowing anything else. The marker's target/session/backend are a fallback: a current `.agent-kit/primary` registration always wins, and `inject=0` there disables injection.
 
 ## Session role bootstrap
 
@@ -57,4 +59,10 @@ Primary and workers share a durable per-crew transcript at `.agent-kit/crew/<slu
 
 ## Backend
 
-All session-backend interaction (wake, notify, pane read/send, tab close, agent status) goes through `backend_*` wrappers in `ak`, selected by `AK_BACKEND` (default `herdr`). Only `herdr` is implemented today; the seam exists so another backend (tmux, zellij, ...) can be added by implementing those cases without touching the command surface. An unknown `AK_BACKEND` fails with a clear error instead of guessing.
+There are two different questions here, and conflating them is what breaks mixed setups.
+
+**Where crews run** (`backend_*` in `ak`): one of `hc` (herdr-core) or `herdr` (legacy). Selected by `AK_BACKEND`, else auto-detected from `HC_TERMINAL_ID` → `hc`, else `HERDR_PANE_ID` → `herdr`, else the legacy `herdr` default. It is recorded per crew in `meta` as `backend=`, so a crew spawned under one runtime is still peeked, steered, and finished through that same runtime after the default changes; `crew_term_field` reads the generic `term_session`/`term_window`/`term_block` fields and falls back to `herdr_session`/`herdr_tab`/`herdr_pane` for metas written before them. An unknown `AK_BACKEND` fails with a clear error instead of guessing. `ak crew-spawn` refuses to spawn into a runtime the caller is not inside (a Rex block or an hc terminal cannot see a Herdr tab), because that silent-green spawn is worse than a failure.
+
+**Where the primary lives** (`primary_wake`): `rex`, `hc`, or `herdr`, read from `.agent-kit/primary` (`backend=`, written by `ak primary-set`). The primary is not a crew, so its backend never comes from `AK_BACKEND` or from a crew's meta. `primary-set` with no arguments self-registers from the environment: `HC_TERMINAL_ID` under hc, `REX_BLOCK` (+ `REX_SESSION`, `REX_SERVER`) in a Rex block, otherwise the current Herdr pane. Registration is `schema=ak-primary.v2` with `backend=`, `target=`, `endpoint=`, `inject=`, `session_id=`, `pi_session=`, and `registered_at=`; a v1 file is read as `backend=herdr`, so it keeps working unchanged.
+
+Wake confirmation differs per backend and is reported honestly. herdr submits through its agent surface and waits for the agent to enter `working`. hc pastes and submits in one `hc send` and confirms from its OSC status; a `blocked` hc target is escalated rather than forced, since hc refuses a send to it without `--force`. A Rex block has no agent-status API for ak to query, so its wake is `rex send` + `rex send-key enter` and is recorded as text-delivery-only. No backend falls back to typing into a target that cannot be proven to be an agent (`AK_WAKE_RAW_FALLBACK=1` opts in explicitly; see `docs/reporting-model.md`).

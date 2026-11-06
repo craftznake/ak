@@ -51,7 +51,9 @@ Phases (backend-dev loop, tracked in .agent-kit/phase):
   research -> planning -> awaiting-approval -> implementing -> testing -> done
 
 Environment:
-  AK_BACKEND             session backend (default: herdr; only herdr implemented)
+  AK_BACKEND             crew runtime: herdr (legacy default) or hc. Unset
+                         auto-detects from HC_TERMINAL_ID / HERDR_PANE_ID.
+                         "rex" is a primary-injector backend, not a crew one.
   AK_HERDR_SESSION       Herdr session name (default: default)
   AK_HERDR_WORKSPACE     Herdr workspace label override; unset uses the
                          current Herdr workspace (HERDR_WORKSPACE_ID) when ak
@@ -204,14 +206,33 @@ doctor() {
     ok=0
     for tool in git npx; do need "$tool" || ok=1; done
     if command -v jj >/dev/null 2>&1; then printf 'ok: jj\n'; else printf 'info: jj not installed\n'; fi
+    # Report every runtime ak can drive, and only fail when the one this
+    # invocation would actually use is missing: herdr is the legacy crew
+    # runtime, hc the current one, and rex is only needed to wake a Rex
+    # primary. Reporting "missing: herdr" as fatal on an hc machine was a
+    # false red; reporting nothing about a missing hc would be a false green.
     if command -v herdr >/dev/null 2>&1; then
         printf 'ok: herdr (%s)\n' "$(herdr status --json 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-160 || printf 'status unavailable')"
     else
-        printf 'missing: herdr (required for Herdr tab helpers)\n' >&2
-        ok=1
+        printf 'info: herdr not installed (legacy crew runtime)\n'
     fi
+    if command -v hc >/dev/null 2>&1; then
+        printf 'ok: hc (%s)\n' "$(hc --version 2>/dev/null || printf 'version unavailable')"
+        printf 'ok: hc server (%s)\n' "$(hc server status --json 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-160 || printf 'status unavailable')"
+    else
+        printf 'info: hc not installed (crew runtime)\n'
+    fi
+    if rex_bin >/dev/null 2>&1; then
+        printf 'ok: rex (%s)\n' "$(rex_call '' version 2>/dev/null | head -n 2 | tr '\n' ' ' || printf 'version unavailable')"
+    else
+        printf 'info: rex not on PATH (only needed to wake a Rex primary)\n'
+    fi
+    case "$(backend_kind)" in
+    herdr) command -v herdr >/dev/null 2>&1 || { printf 'missing: herdr (selected crew backend; set AK_BACKEND=hc to use hc)\n' >&2; ok=1; } ;;
+    hc) command -v hc >/dev/null 2>&1 || { printf 'missing: hc (selected crew backend)\n' >&2; ok=1; } ;;
+    esac
     if command -v jq >/dev/null 2>&1; then printf 'ok: jq\n'; else
-        printf 'missing: jq (required for Herdr JSON parsing)\n' >&2
+        printf 'missing: jq (required for backend JSON parsing)\n' >&2
         ok=1
     fi
     return "$ok"
@@ -605,9 +626,15 @@ is_registered_crew_target() {
     [ -d "$base" ] || return 1
     find "$base" -mindepth 2 -maxdepth 2 -name meta -type f 2>/dev/null | while IFS= read -r meta; do
         slug=$(basename "$(dirname "$meta")")
-        pane=$(awk -F= '$1=="herdr_pane" {print substr($0, index($0,"=")+1); exit}' "$meta")
-        tab=$(awk -F= '$1=="herdr_tab" {print substr($0, index($0,"=")+1); exit}' "$meta")
-        if [ "$target" = "$slug" ] || { [ -n "$pane" ] && [ "$target" = "$pane" ]; } || { [ -n "$tab" ] && [ "$target" = "$tab" ]; }; then
+        # Generic term_* fields first, then the herdr_* names a meta written
+        # before those existed still carries.
+        block=$(awk -F= '$1=="term_block" || $1=="herdr_pane" {print substr($0, index($0,"=")+1); exit}' "$meta")
+        window=$(awk -F= '$1=="term_window" || $1=="herdr_tab" {print substr($0, index($0,"=")+1); exit}' "$meta")
+        name=$(awk -F= '$1=="term_name" {print substr($0, index($0,"=")+1); exit}' "$meta")
+        if [ "$target" = "$slug" ] || [ "$target" = "crew-$slug" ] ||
+            { [ -n "$block" ] && [ "$target" = "$block" ]; } ||
+            { [ -n "$window" ] && [ "$target" = "$window" ]; } ||
+            { [ -n "$name" ] && [ "$target" = "$name" ]; }; then
             printf '%s\n' "$slug"
             exit 0
         fi
@@ -625,37 +652,102 @@ primary_set() {
         shift
     fi
     target=${1:-}
+    endpoint=
+    agent=
+    cwd=
+    info=
     explicit_target=0
-    if [ -z "$target" ]; then
-        info=$(herdr pane current --current --session "$session" 2>/dev/null) || {
-            printf 'could not inspect current Herdr pane; pass an explicit target\n' >&2
-            exit 1
-        }
-    else
-        explicit_target=1
-        if is_registered_crew_target "$target"; then
-            printf 'refusing to register crew target as primary: %s\n' "$target" >&2
-            printf 'run primary-set from the actual primary Herdr pane, or pass its pane id explicitly\n' >&2
-            exit 1
+    [ -n "$target" ] && explicit_target=1
+    # Zero-argument self-registration: the terminal ak is running inside says
+    # where the primary lives, so no multiplexer round trip can disagree with
+    # reality. An explicit target keeps the long-standing Herdr form unless
+    # the caller is inside Rex or an hc terminal, where the id names that
+    # runtime instead.
+    if [ -n "$target" ]; then
+        if [ -n "${REX_BLOCK:-}" ]; then
+            backend=rex
+            endpoint=${REX_SERVER:-}
+        elif [ -n "${HC_TERMINAL_ID:-}" ]; then
+            backend=hc
+        else
+            backend=herdr
         fi
-        info=$(herdr pane get "$target" --session "$session" 2>/dev/null || herdr agent get "$target" --session "$session" 2>/dev/null || true)
-        [ -n "$info" ] || {
-            printf 'primary target not found in Herdr session %s: %s\n' "$session" "$target" >&2
+    elif [ -n "${HC_TERMINAL_ID:-}" ]; then
+        backend=hc
+        target=$HC_TERMINAL_ID
+        session=
+    elif [ -n "${REX_BLOCK:-}" ]; then
+        backend=rex
+        target=$REX_BLOCK
+        endpoint=${REX_SERVER:-}
+        session=${REX_SESSION:-$session}
+    else
+        backend=herdr
+        info=$(herdr pane current --current --session "$session" 2>/dev/null) || {
+            printf 'could not inspect current Herdr pane; pass an explicit target, or run from a Rex block or an hc terminal\n' >&2
             exit 1
         }
     fi
-    target=$(printf '%s' "$info" | jq -r '.result.pane.pane_id // .pane.pane_id // .pane_id // .result.agent.pane_id // .agent.pane_id // empty' 2>/dev/null)
-    agent=$(printf '%s' "$info" | jq -r '.result.pane.agent // .pane.agent // .result.agent.agent // .agent.agent // empty' 2>/dev/null)
-    tab=$(printf '%s' "$info" | jq -r '.result.pane.tab_id // .pane.tab_id // .result.agent.tab_id // .agent.tab_id // empty' 2>/dev/null)
-    workspace=$(printf '%s' "$info" | jq -r '.result.pane.workspace_id // .pane.workspace_id // .result.agent.workspace_id // .agent.workspace_id // empty' 2>/dev/null)
-    cwd=$(printf '%s' "$info" | jq -r '.result.pane.cwd // .pane.cwd // .result.agent.cwd // .agent.cwd // empty' 2>/dev/null)
+    case "$backend" in
+    rex)
+        [ -n "$target" ] || {
+            printf 'no REX_BLOCK in this environment; pass an explicit target or run from the primary Rex block\n' >&2
+            exit 1
+        }
+        rex_cmd=$(rex_bin) || {
+            printf 'missing: rex (set REX_BIN_DIR or put rex on PATH); pass an explicit target for a Herdr pane instead\n' >&2
+            exit 1
+        }
+        block_json=$(rex_call "$endpoint" block inspect "$target" --json 2>&1) || {
+            printf 'primary Rex block not found: %s\n' "$target" >&2
+            exit 1
+        }
+        cwd=$(printf '%s' "$block_json" | jq -r '.cwd // .block.cwd // empty' 2>/dev/null || true)
+        ;;
+    hc)
+        [ -n "$target" ] || {
+            printf 'no HC_TERMINAL_ID in this environment; pass an explicit target or run from the primary hc terminal\n' >&2
+            exit 1
+        }
+        command -v hc >/dev/null 2>&1 || {
+            printf 'missing: hc\n' >&2
+            exit 1
+        }
+        hc_out=$(hc get "$target" --json 2>&1) || {
+            printf 'primary hc terminal not found: %s (%s)\n' "$target" "$hc_out" >&2
+            exit 1
+        }
+        hc_state=$(printf '%s' "$hc_out" | jq -r '.state // empty' 2>/dev/null || true)
+        [ "$hc_state" = live ] || {
+            printf 'primary hc terminal is %s, not live: %s\n' "${hc_state:-unknown}" "$target" >&2
+            exit 1
+        }
+        cwd=$(printf '%s' "$hc_out" | jq -r '.cwd // empty' 2>/dev/null || true)
+        ;;
+    herdr)
+        if [ "$explicit_target" = 1 ]; then
+            info=$(herdr pane get "$target" --session "$session" 2>/dev/null || herdr agent get "$target" --session "$session" 2>/dev/null || true)
+            [ -n "$info" ] || {
+                printf 'primary target not found in Herdr session %s: %s\n' "$session" "$target" >&2
+                exit 1
+            }
+        fi
+        target=$(printf '%s' "$info" | jq -r '.result.pane.pane_id // .pane.pane_id // .pane_id // .result.agent.pane_id // .agent.pane_id // empty' 2>/dev/null)
+        agent=$(printf '%s' "$info" | jq -r '.result.pane.agent // .pane.agent // .result.agent.agent // .agent.agent // empty' 2>/dev/null)
+        cwd=$(printf '%s' "$info" | jq -r '.result.pane.cwd // .pane.cwd // .result.agent.cwd // .agent.cwd // empty' 2>/dev/null)
+        ;;
+    *)
+        printf 'unsupported primary backend: %s (expected rex, hc, or herdr)\n' "$backend" >&2
+        exit 1
+        ;;
+    esac
     [ -n "$target" ] || {
         printf 'could not determine primary target\n' >&2
         exit 1
     }
-    if [ "$explicit_target" = 0 ] && is_registered_crew_target "$target"; then
-        printf 'refusing to register crew pane as primary: %s\n' "$target" >&2
-        printf 'switch to the actual primary Herdr pane and run primary-set there\n' >&2
+    if is_registered_crew_target "$target"; then
+        printf 'refusing to register crew target as primary: %s\n' "$target" >&2
+        printf 'run primary-set from the actual primary terminal, not from inside a crew\n' >&2
         exit 1
     fi
     ensure_runtime_ignored
@@ -671,13 +763,13 @@ primary_set() {
     primary_tmp="$primary_file.tmp-$$"
     trap 'rm -f "$primary_tmp"' EXIT HUP INT TERM
     cat >"$primary_tmp" <<EOF
-schema=ak-primary.v1
+schema=ak-primary.v2
+backend=$backend
 session=$session
 target=$target
+endpoint=$endpoint
 agent=$agent
-tab=${tab:-}
-workspace=${workspace:-}
-cwd=${cwd:-}
+cwd=$cwd
 inject=$inject
 session_id=$(rand_hex)
 pi_session=${PI_SESSION_ID:-}
@@ -685,7 +777,7 @@ registered_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
     mv "$primary_tmp" "$primary_file"
     trap - EXIT HUP INT TERM
-    printf 'primary target registered: %s\n' "$target"
+    printf 'primary target registered: %s (backend: %s)\n' "$target" "$backend"
     if [ "$inject" = 1 ]; then
         printf 'primary wakeup: enabled (crew reports will message this agent)\n'
     else
@@ -711,9 +803,127 @@ primary_inject() {
     awk -F= '$1=="inject" {print substr($0, index($0,"=")+1); exit}' "$path"
 }
 
+# Where the primary lives (rex | hc | herdr). A registration written before
+# backends existed (ak-primary.v1) names a Herdr pane, so v1 files keep
+# working exactly as before.
+primary_backend() {
+    path=$(primary_path)
+    [ -f "$path" ] || return 1
+    b=$(awk -F= '$1=="backend" {print substr($0, index($0,"=")+1); exit}' "$path")
+    printf '%s\n' "${b:-herdr}"
+}
+
+primary_endpoint() {
+    path=$(primary_path)
+    [ -f "$path" ] || return 1
+    awk -F= '$1=="endpoint" {print substr($0, index($0,"=")+1); exit}' "$path"
+}
+
+# Resolve the Rex CLI. REX_BIN_DIR is exported by Rex into the terminals it
+# creates and is the binary that matches that server, so prefer it over
+# whatever `rex` PATH happens to hold.
+rex_bin() {
+    if [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
+        printf '%s\n' "$REX_BIN_DIR/rex"
+        return 0
+    fi
+    command -v rex 2>/dev/null || return 1
+}
+
+# Run the Rex CLI, pointing it at a recorded endpoint when the caller's
+# environment does not already name one.
+rex_call() {
+    rex_ep=$1
+    shift
+    rex_cmd=$(rex_bin) || return 1
+    if [ -n "$rex_ep" ] && [ -z "${REX_SERVER:-}" ]; then
+        REX_SERVER=$rex_ep "$rex_cmd" "$@"
+    else
+        "$rex_cmd" "$@"
+    fi
+}
+
+# Wake a Rex block: the primary injector. rex send writes literal text and does
+# NOT submit, so an explicit send-key enter is required. Rex exposes no
+# agent-status API for a program in a block, so this is text delivery: ak can
+# prove Rex accepted the text and the Enter, not that the agent read them. It
+# says so instead of claiming a confirmed acceptance, and it never falls back
+# to typing into a block proven not to be an agent.
+rex_wake() {
+    (
+        rex_target=$1
+        rex_message=$2
+        rex_endpoint=${3:-}
+        [ -n "$rex_target" ] || {
+            printf 'error: no Rex target to wake\n' >&2
+            return 1
+        }
+        rex_bin >/dev/null 2>&1 || {
+            printf 'error: rex not found (set REX_BIN_DIR or put rex on PATH); cannot wake Rex target %s\n' "$rex_target" >&2
+            return 1
+        }
+        if ! rex_call "$rex_endpoint" block inspect "$rex_target" --json >/dev/null 2>&1; then
+            printf 'error: primary Rex target %s cannot be resolved; the registration is stale and the wake was not delivered\n' "$rex_target" >&2
+            return 1
+        fi
+        rex_status=$(rex_call "$rex_endpoint" block call -b "$rex_target" program_status 2>/dev/null | jq -r '(.records // [])[0].state // empty' 2>/dev/null || true)
+        case "$rex_status" in
+        none)
+            # The block reports no program status: it is not an agent (a shell,
+            # an editor, ...). Typing a report into it is how a crew report
+            # ended up in an nvim buffer, so it takes the same explicit opt-in
+            # as the herdr raw-pane path.
+            if [ "${AK_WAKE_RAW_FALLBACK:-0}" != 1 ]; then
+                printf 'error: primary Rex target %s is not a live agent (program_status: none); refusing to type into it\n' "$rex_target" >&2
+                printf 'error: raw pane wake is opt-in and disabled (set AK_WAKE_RAW_FALLBACK=1 to allow it); recording the wake as undelivered\n' >&2
+                return 1
+            fi
+            printf 'warning: raw pane wake fallback explicitly enabled (AK_WAKE_RAW_FALLBACK=1); typing into %s (program_status: none)\n' "$rex_target" >&2
+            ;;
+        '')
+            printf 'note: primary Rex target %s reported no program status; text delivery only, acceptance cannot be confirmed\n' "$rex_target" >&2
+            ;;
+        esac
+        if ! printf '%s' "$rex_message" | rex_call "$rex_endpoint" send -b "$rex_target" >/dev/null 2>&1; then
+            printf 'error: wake send failed for Rex target %s\n' "$rex_target" >&2
+            return 1
+        fi
+        if ! rex_call "$rex_endpoint" send-key -b "$rex_target" enter >/dev/null 2>&1; then
+            printf 'error: wake text reached Rex block %s but the submit key was not confirmed\n' "$rex_target" >&2
+            return 2
+        fi
+        printf 'note: woke Rex primary %s by text injection (text-delivery only: a Rex-native primary has no agent status to confirm against)\n' "$rex_target" >&2
+        return 0
+    )
+}
+
+# Wake the PRIMARY, dispatching on the primary's own backend from
+# `.agent-kit/primary` - never on the crew runtime. That separation is what
+# lets hc crews report to a Rex primary (and an old herdr crew report to the
+# same primary) without a fourth abstraction.
+# $1 backend, $2 session, $3 target, $4 message, $5 endpoint.
+primary_wake() {
+    wake_backend=$1
+    wake_session=$2
+    wake_target=$3
+    wake_message=$4
+    wake_endpoint=${5:-}
+    case "$wake_backend" in
+    rex) rex_wake "$wake_target" "$wake_message" "$wake_endpoint" ;;
+    hc) (AK_BACKEND=hc; backend_wake "$wake_session" "$wake_target" "$wake_message") ;;
+    herdr | '') (AK_BACKEND=herdr; backend_wake "$wake_session" "$wake_target" "$wake_message") ;;
+    *)
+        printf 'error: unknown primary backend in registration: %s (expected rex, hc, or herdr)\n' "$wake_backend" >&2
+        return 1
+        ;;
+    esac
+}
+
 primary_notify() {
     message=$*
+    pbackend=$(primary_backend 2>/dev/null || printf herdr)
     session=$(primary_session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")
+    endpoint=$(primary_endpoint 2>/dev/null || true)
     backend_notify "$session" "agent-kit crew update" "$message"
     [ "${AK_NO_WAKE:-0}" = 1 ] && return 0
     [ "$(primary_inject 2>/dev/null || printf 1)" = 1 ] || return 0
@@ -725,12 +935,13 @@ primary_notify() {
         printf 'error: primary registration %s has no target; the wake was not delivered\n' "$(primary_path)" >&2
         return 1
     fi
-    # Fire-and-forget wake via the backend seam. Errors are NOT suppressed:
-    # a wake that could not be delivered must be visible to the caller.
-    if ! backend_wake "$session" "$target" "$message"; then
-        rc=$?
-        printf 'error: primary wake failed for target %s (exit %s); the message was not delivered\n' "$target" "$rc" >&2
-        return "$rc"
+    # Fire-and-forget wake through the primary's own backend. Errors are NOT
+    # suppressed: a wake that could not be delivered must be visible.
+    wake_rc=0
+    primary_wake "$pbackend" "$session" "$target" "$message" "$endpoint" || wake_rc=$?
+    if [ "$wake_rc" != 0 ]; then
+        printf 'error: primary wake failed for target %s (exit %s); the message was not delivered\n' "$target" "$wake_rc" >&2
+        return "$wake_rc"
     fi
 }
 
@@ -964,22 +1175,33 @@ inbox_ring() {
         [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
         return 0
     fi
-    pane=$(crew_meta_field "$slug" herdr_pane 2>/dev/null || true)
-    session=$(crew_meta_field "$slug" herdr_session 2>/dev/null || true)
-    [ -n "$pane" ] && [ -n "$session" ] || return 1
-    status=$(backend_agent_status "$session" "$pane")
+    pane=$(crew_term_field "$slug" block 2>/dev/null || true)
+    session=$(crew_term_field "$slug" session 2>/dev/null || true)
+    [ -n "$pane" ] || return 1
+    cb=$(crew_backend "$slug")
+    status=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
     case "$status" in
-    idle | working | blocked | done)
+    idle | working | done)
         [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
-        backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1
+        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1
         return 0
         ;;
-    agent_not_found)
+    blocked)
+        # A blocked agent is waiting for a person. hc refuses a send to it
+        # without --force and ak never forces, so escalate instead of ringing
+        # into a permission dialog. (herdr has no such refusal; its blocked
+        # ring keeps the old behaviour until that path is retired.)
+        [ "$cb" = hc ] && return 3
+        [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
+        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1
+        return 0
+        ;;
+    agent_not_found | exited)
         return 3
         ;;
     *)
         [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
-        backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1 || return 1
+        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1 || return 1
         return 0
         ;;
     esac
@@ -1170,10 +1392,10 @@ pending_sweep() {
     root=$1 slug=$2
     d=$(pending_dir "$root" "$slug")
     [ -d "$d" ] || return 0
-    pane=$(crew_meta_field "$slug" herdr_pane 2>/dev/null || true)
-    session=$(crew_meta_field "$slug" herdr_session 2>/dev/null || true)
+    pane=$(crew_term_field "$slug" block 2>/dev/null || true)
+    session=$(crew_term_field "$slug" session 2>/dev/null || true)
     status=
-    [ -n "$pane" ] && [ -n "$session" ] && status=$(backend_agent_status "$session" "$pane")
+    [ -n "$pane" ] && status=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
     case "$status" in working | blocked) return 0 ;; esac
     grace=${AK_INBOX_GRACE_SECS:-90}
     now=$(date +%s)
@@ -1265,6 +1487,39 @@ crew_field() {
     awk -F= -v f="$field" '$1==f {sub($1"=", ""); print; exit}' "$meta"
 }
 
+# The runtime that owns a crew's terminal. A meta written before the field
+# existed (or by an older ak) is a Herdr crew, so per-crew operations keep
+# working after the default backend flips.
+crew_backend() {
+    b=$(crew_field "$1" backend 2>/dev/null || true)
+    printf '%s\n' "${b:-herdr}"
+}
+
+# A crew's terminal address, read through the generic term_* fields and
+# falling back to the herdr_* names older metas carry. $2 is
+# session|window|block. Empty when the runtime has no such level (hc has no
+# session or window, and term_session is often empty by design).
+crew_term_field() {
+    v=$(crew_field "$1" "term_$2" 2>/dev/null || true)
+    if [ -z "$v" ]; then
+        case "$2" in
+        session) v=$(crew_field "$1" herdr_session 2>/dev/null || true) ;;
+        window) v=$(crew_field "$1" herdr_tab 2>/dev/null || true) ;;
+        block) v=$(crew_field "$1" herdr_pane 2>/dev/null || true) ;;
+        esac
+    fi
+    printf '%s\n' "$v"
+}
+
+# Run a backend function against a specific crew's backend without disturbing
+# the caller's AK_BACKEND. Output and exit status are the function's own.
+crew_backend_run() {
+    slug=$1
+    shift
+    cb=$(crew_backend "$slug")
+    (AK_BACKEND=$cb; "$@")
+}
+
 crew_worktree_clean() {
     worktree=$1
     [ -d "$worktree" ] || return 2
@@ -1275,26 +1530,27 @@ crew_worktree_clean() {
     fi
 }
 
-# Deliver the startup prompt to a freshly spawned crew pane and PROVE it landed
-# AND was accepted. A crew that boots without its brief is useless, so an
+# Deliver the startup prompt to a freshly spawned crew terminal and PROVE it
+# landed AND was accepted. A crew that boots without its brief is useless, so an
 # unconfirmed delivery is a hard failure (non-zero return) that the caller must
 # turn into a failed spawn - never a warning.
 #
-# Crews run through `herdr pane run` (this herdr cannot attach a named agent to
-# an existing pane), so the prompt is submitted as raw pane input - the same
-# path `ak crew-send` uses. Readiness is Herdr's own agent state: "idle"/"done"
-# means the agent is sitting at its prompt. Acceptance is then proven by the
-# agent LEAVING that state, because visible text alone is not enough - while the
-# TUI is still settling, the submit Enter can be swallowed and leave the prompt
-# sitting in the input box with the agent still idle. In that case the Enter is
-# re-pressed until the agent starts working.
+# Readiness is the runtime's own agent state: "idle"/"done" means the agent is
+# sitting at its prompt. Acceptance is then proven by the agent LEAVING that
+# state, because visible text alone is not enough - while the TUI is still
+# settling, the submit can be swallowed and leave the prompt sitting in the
+# input box with the agent still idle. Where the backend sends text and the
+# submit as separate steps (herdr) the Enter is re-pressed until the agent
+# starts working; where the send already submits (hc's `hc send`) there is
+# nothing to re-press and a silently idle agent simply fails the deadline.
 #
-# Failure modes are kept distinct: "no agent registered" and "pane not ready"
-# are reported separately from a send that cannot be confirmed. $4 is the herdr
-# agent kind the crew command resolves to ("" for an arbitrary command, which
-# has no agent state to check); $5 is a substring that must become visible in
-# the pane once the prompt lands. $6 is a single overall wall-clock deadline
-# (ms) bounding BOTH phases so a broken pane can never hang spawn forever.
+# Failure modes are kept distinct: "no agent registered" and "terminal not
+# ready" are reported separately from a send that cannot be confirmed. $4 is
+# the backend agent kind the crew command resolves to ("" for an arbitrary
+# command, which has no agent state to check); $5 is a substring that must
+# become visible once the prompt lands. $6 is a single overall wall-clock
+# deadline (ms) bounding BOTH phases so a broken terminal can never hang spawn
+# forever.
 crew_deliver_startup_prompt() {
     session=$1
     pane=$2
@@ -1320,17 +1576,17 @@ crew_deliver_startup_prompt() {
         esac
         if [ "$elapsed" -ge "$ready_budget" ]; then
             if [ -n "$expect_kind" ]; then
-                if [ "$status" = agent_not_found ] || [ "$status" = unknown ]; then
-                    printf 'error: no %s agent registered in crew pane %s after %sms (last status: %s)\n' \
+                if [ "$status" = agent_not_found ] || [ "$status" = unknown ] || [ "$status" = exited ]; then
+                    printf 'error: no %s agent registered in crew terminal %s after %sms (last status: %s)\n' \
                         "$expect_kind" "$pane" "$ready_budget" "$status" >&2
                 else
-                    printf 'error: crew pane %s never became input-ready after %sms (last status: %s)\n' \
+                    printf 'error: crew terminal %s never became input-ready after %sms (last status: %s)\n' \
                         "$pane" "$ready_budget" "$status" >&2
                 fi
                 return 1
             fi
-            printf 'note: no herdr agent detected in crew pane %s after %sms (status: %s); submitting the startup prompt as raw pane input\n' \
-                "$pane" "$ready_budget" "$status" >&2
+            printf 'note: no %s agent detected in crew terminal %s after %sms (status: %s); submitting the startup prompt as raw input\n' \
+                "$(backend_kind)" "$pane" "$ready_budget" "$status" >&2
             break
         fi
         sleep 0.5
@@ -1339,7 +1595,7 @@ crew_deliver_startup_prompt() {
 
     before=$status
     if ! backend_pane_send "$session" "$pane" "$prompt"; then
-        printf 'error: could not send the startup prompt to crew pane %s\n' "$pane" >&2
+        printf 'error: could not send the startup prompt to crew terminal %s\n' "$pane" >&2
         return 1
     fi
 
@@ -1356,14 +1612,16 @@ crew_deliver_startup_prompt() {
             done)
                 [ "$before" = idle ] && return 0
                 ;;
-            agent_not_found | unknown | '')
-                printf 'error: crew agent vanished from pane %s before accepting its startup prompt (last status: %s)\n' "$pane" "$status" >&2
+            agent_not_found | unknown | exited | '')
+                printf 'error: crew agent vanished from %s before accepting its startup prompt (last status: %s)\n' "$pane" "$status" >&2
                 return 1
                 ;;
             esac
             # Still idle with the prompt sitting in its input box: the submit
-            # Enter was swallowed while the TUI was settling. Nudge it again.
-            if [ "$since_submit" -ge "$submit_retry" ]; then
+            # was swallowed while the TUI was settling. Nudge it again - only
+            # for a backend whose send and submit are separate steps; hc's send
+            # already submitted, so re-pressing would submit an empty line.
+            if ! backend_send_includes_submit && [ "$since_submit" -ge "$submit_retry" ]; then
                 backend_pane_submit "$session" "$pane" || true
                 since_submit=0
             fi
@@ -1373,7 +1631,7 @@ crew_deliver_startup_prompt() {
             return 0
         fi
         if [ "$elapsed" -ge "$overall_budget" ]; then
-            printf 'error: startup prompt was sent to crew pane %s but delivery could not be confirmed within %sms (last status: %s)\n' \
+            printf 'error: startup prompt was sent to crew terminal %s but delivery could not be confirmed within %sms (last status: %s)\n' \
                 "$pane" "$overall_budget" "$status" >&2
             return 1
         fi
@@ -1383,13 +1641,34 @@ crew_deliver_startup_prompt() {
     done
 }
 
+# Refuse to spawn a crew into a runtime the caller is not inside. A caller in
+# a plain shell (or CI) has no terminal identity and keeps the historical
+# behaviour of landing crews in the backend's default workspace. A caller
+# inside a Rex block or an hc terminal must use a backend that can show the
+# crew: the silent-green failure mode - "crew spawned" for a tab the primary
+# cannot see - was a real cost, not a hypothetical.
+backend_spawn_guard() {
+    guard_backend=$(backend_kind)
+    if [ -n "${REX_BLOCK:-}" ] && [ "$guard_backend" != rex ]; then
+        printf 'error: this shell is inside a Rex block (%s) but the crew backend is %s; the crew would run in a tab this primary cannot see.\n' "$REX_BLOCK" "$guard_backend" >&2
+        printf 'error: set AK_BACKEND=hc to run crews under hc, which ak can address from outside a terminal.\n' >&2
+        return 1
+    fi
+    if [ -n "${HC_TERMINAL_ID:-}" ] && [ "$guard_backend" = herdr ]; then
+        printf 'error: this shell is inside an hc terminal (%s) but the crew backend is herdr; the crew would run in a tab this terminal cannot see.\n' "$HC_TERMINAL_ID" >&2
+        printf 'error: unset AK_BACKEND or set AK_BACKEND=hc to run the crew in hc.\n' >&2
+        return 1
+    fi
+}
+
 crew_spawn() {
     [ "$#" -ge 2 ] || {
         printf 'usage: ak crew-spawn <slug> <brief text...>\n' >&2
         exit 2
     }
-    need herdr >/dev/null
+    backend_require
     need jq >/dev/null
+    backend_spawn_guard || exit 1
     slug=$(slugify "$1")
     shift
     [ -n "$slug" ] || {
@@ -1435,6 +1714,8 @@ crew_spawn() {
     # never makes the worktree look dirty in git or jj.
     primary_session_val=$(primary_field_at "$root" session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")
     primary_target_val=$(primary_field_at "$root" target 2>/dev/null || true)
+    primary_backend_val=$(primary_field_at "$root" backend 2>/dev/null || printf herdr)
+    primary_endpoint_val=$(primary_field_at "$root" endpoint 2>/dev/null || true)
     mkdir -p "$worktree/.agent-kit"
     cat >"$worktree/.agent-kit/role" <<EOF
 role=worker
@@ -1442,6 +1723,8 @@ slug=$slug
 primary_repo=$root
 primary_session=$primary_session_val
 primary_target=$primary_target_val
+primary_backend=$primary_backend_val
+primary_endpoint=$primary_endpoint_val
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
     cat >"$crew_dir/brief.md" <<EOF
@@ -1480,11 +1763,12 @@ EOF
 EOF
     crew_state_write "$root" "$slug" spawning
     cmd=${AK_CREW_COMMAND:-pi}
+    spawn_backend=$(backend_kind)
     crew_agent_name=$(slugify "crew-$slug" | cut -c1-32)
-    # Write a discoverable meta BEFORE the herdr tab is created, so an aborted
-    # spawn (tab/pane failure) does not leave an orphan worktree that
-    # crew-status / crew-audit / crew-finish cannot see. The herdr_* fields are
-    # filled in below once the tab exists.
+    # Write a discoverable meta BEFORE the crew terminal is created, so an
+    # aborted spawn (terminal failure) does not leave an orphan worktree that
+    # crew-status / crew-audit / crew-finish cannot see. The term_* and
+    # backend= fields are filled in below once the terminal exists.
     cat >"$crew_dir/meta" <<EOF
 slug=$slug
 repo=$root
@@ -1495,10 +1779,22 @@ jj_change=$jj_change
 brief=$crew_dir/brief.md
 title=$title
 session_id=$session_id_val
+backend=$spawn_backend
 command=$cmd
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
-    AK_TAB_AGENT_NAME=$crew_agent_name herdr_tab_create "crew-$slug" "$worktree" "$cmd"
+    if ! AK_TAB_AGENT_NAME=$crew_agent_name backend_spawn_crew "$slug" "$worktree" "$cmd"; then
+        # The worktree already exists, so a start failure must leave a visible,
+        # retireable crew instead of an orphan directory nothing can see.
+        crew_state_transition "$root" "$slug" failed || true
+        printf 'error: crew %s worktree was created but its %s terminal could not be started.\n' "$slug" "$spawn_backend" >&2
+        printf 'error: retire it with: %s crew-finish --abandon %s\n' "$ak_cmd" "$slug" >&2
+        exit 1
+    fi
+    # herdr_* fields are still written for the herdr backend: the crew-status
+    # extension and in-flight crews read them until the panel moves to the
+    # generic fields. term_* is the contract new code reads, and
+    # crew_term_field falls back to herdr_* for metas written before it.
     cat >"$crew_dir/meta" <<EOF
 slug=$slug
 repo=$root
@@ -1509,22 +1805,25 @@ jj_change=$jj_change
 brief=$crew_dir/brief.md
 title=$title
 session_id=$session_id_val
-herdr_session=$HERDR_CREATED_SESSION
-herdr_workspace=$HERDR_CREATED_WORKSPACE
-herdr_tab=$HERDR_CREATED_TAB
-herdr_pane=$HERDR_CREATED_PANE
+backend=$spawn_backend
+term_session=$TERM_CREATED_SESSION
+term_window=$TERM_CREATED_WINDOW
+term_block=$TERM_CREATED_BLOCK
+herdr_session=$TERM_CREATED_SESSION
+herdr_tab=$TERM_CREATED_WINDOW
+herdr_pane=$TERM_CREATED_BLOCK
 command=$cmd
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
-    if [ -n "${HERDR_CREATED_PANE:-}" ]; then
+    if [ -n "${TERM_CREATED_BLOCK:-}" ]; then
         startup_prompt="Read $crew_dir/brief.md and begin. When ready, hand back from this worktree with: $ak_cmd done \"summary, files changed, checks, blockers\""
         timeout=${AK_CREW_STARTUP_TIMEOUT:-120000}
         # The crew must receive its brief or the spawn must fail: an
         # unconfirmed delivery exits non-zero instead of printing "crew
         # spawned" over a silently deaf crew.
-        if ! crew_deliver_startup_prompt "$HERDR_CREATED_SESSION" "$HERDR_CREATED_PANE" "$startup_prompt" "${HERDR_CREATED_AGENT_KIND:-}" "$crew_dir/brief.md" "$timeout"; then
+        if ! crew_deliver_startup_prompt "$TERM_CREATED_SESSION" "$TERM_CREATED_BLOCK" "$startup_prompt" "${TERM_CREATED_AGENT_KIND:-}" "$crew_dir/brief.md" "$timeout"; then
             crew_state_transition "$root" "$slug" failed || true
-            printf 'error: crew %s was created in pane %s but its startup prompt was NOT delivered; the crew is running without its brief.\n' "$slug" "$HERDR_CREATED_PANE" >&2
+            printf 'error: crew %s was created in terminal %s but its startup prompt was NOT delivered; the crew is running without its brief.\n' "$slug" "$TERM_CREATED_BLOCK" >&2
             printf 'error: crew state is at %s; deliver the brief manually with:\n  %s crew-send %s "Read %s and begin."\n' "$crew_dir" "$ak_cmd" "$slug" "$crew_dir/brief.md" >&2
             printf 'error: once handled, retire the crew with: %s crew-finish --abandon %s\n' "$ak_cmd" "$slug" >&2
             exit 1
@@ -1559,15 +1858,15 @@ crew_status() {
     for meta in "$base"/*/meta; do
         [ -f "$meta" ] || continue
         slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        pane=$(awk -F= '$1=="herdr_pane" {print $2}' "$meta")
-        session=$(awk -F= '$1=="herdr_session" {print $2}' "$meta")
+        pane=$(crew_term_field "$slug" block 2>/dev/null || true)
+        session=$(crew_term_field "$slug" session 2>/dev/null || true)
         worktree=$(awk -F= '$1=="worktree" {print $2}' "$meta")
         branch=$(awk -F= '$1=="branch" {print $2}' "$meta")
         report=$(crew_report_path "$slug")
         # Authoritative lifecycle state (the source of truth), with the live
         # agent probe shown separately and clearly labelled.
         state=$(crew_state_get "$root" "$slug")
-        live=$(backend_agent_status "$session" "$pane")
+        live=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
         [ -n "$live" ] || live=unknown
         if [ -n "$worktree" ] && [ -d "$worktree" ]; then
             if crew_worktree_clean "$worktree"; then
@@ -1597,13 +1896,13 @@ crew_audit() {
     for meta in "$base"/*/meta; do
         [ -f "$meta" ] || continue
         slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        pane=$(awk -F= '$1=="herdr_pane" {print $2}' "$meta")
-        session=$(awk -F= '$1=="herdr_session" {print $2}' "$meta")
+        pane=$(crew_term_field "$slug" block 2>/dev/null || true)
+        session=$(crew_term_field "$slug" session 2>/dev/null || true)
         worktree=$(awk -F= '$1=="worktree" {print $2}' "$meta")
         branch=$(awk -F= '$1=="branch" {print $2}' "$meta")
         report=$(crew_report_path "$slug")
         state=$(crew_state_get "$root" "$slug")
-        live=$(backend_agent_status "$session" "$pane")
+        live=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
         [ -n "$live" ] || live=unknown
         if [ -n "$worktree" ] && [ -d "$worktree" ]; then
             if crew_worktree_clean "$worktree"; then
@@ -1742,11 +2041,11 @@ crew_cost_prompt() {
     for meta in "$base"/*/meta; do
         [ -f "$meta" ] || continue
         slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        pane=$(awk -F= '$1=="herdr_pane" {print $2}' "$meta")
-        session=$(awk -F= '$1=="herdr_session" {print $2}' "$meta")
-        [ -n "$pane" ] && [ -n "$session" ] || continue
+        pane=$(crew_term_field "$slug" block 2>/dev/null || true)
+        session=$(crew_term_field "$slug" session 2>/dev/null || true)
+        [ -n "$pane" ] || continue
         message="Please log current estimated spend with: $ak_cmd crew-cost $slug <usd|unknown> \"model/session, token estimate if known, and what work the spend covered\". ${custom:-}"
-        backend_pane_send "$session" "$pane" "$message" >/dev/null 2>&1 || continue
+        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$message" >/dev/null 2>&1 || continue
         sent=$((sent + 1))
     done
     printf 'cost prompts sent: %s\n' "$sent"
@@ -1862,8 +2161,8 @@ crew_finish() {
     }
     worktree=$(crew_field "$slug" worktree)
     branch=$(crew_field "$slug" branch)
-    tab=$(crew_field "$slug" herdr_tab)
-    session=$(crew_field "$slug" herdr_session)
+    tab=$(crew_term_field "$slug" block)
+    session=$(crew_term_field "$slug" session)
     report=$(crew_report_path "$slug")
     # Per-crew lock serializes finish against a concurrent ak done / crew-report,
     # so finish can never tear down a worktree while a report is in flight.
@@ -1955,15 +2254,19 @@ EOF
             fi
         fi
     fi
-    if command -v herdr >/dev/null 2>&1 && [ -n "$tab" ] && [ -n "$session" ]; then
-        backend_tab_close "$session" "$tab" || {
+    if [ -n "$tab" ]; then
+        close_backend=$(crew_backend "$slug")
+        if [ "$close_backend" = herdr ] && ! command -v herdr >/dev/null 2>&1; then
+            # Legacy: no herdr on PATH, so there is no tab of ours to close.
+            :
+        elif ! crew_backend_run "$slug" backend_tab_close "$session" "$tab"; then
             if [ "$abandon_failed" = 1 ]; then
-                printf 'warning: could not close crew tab for %s; abandoning anyway\n' "$slug" >&2
+                printf 'warning: could not close crew terminal for %s; abandoning anyway\n' "$slug" >&2
             else
-                printf 'could not close crew tab for %s\n' "$slug" >&2
+                printf 'could not close crew terminal for %s\n' "$slug" >&2
                 exit 1
             fi
-        }
+        fi
     fi
     if [ "$vcs" = jj ]; then
         jj -R "$root" workspace forget "$slug" >/dev/null 2>&1 || {
@@ -2036,9 +2339,9 @@ crew_peek() {
     }
     slug=$(slugify "$1")
     lines=${2:-80}
-    pane=$(crew_meta_field "$slug" herdr_pane)
-    session=$(crew_meta_field "$slug" herdr_session)
-    backend_pane_read "$session" "$pane" "$lines"
+    pane=$(crew_term_field "$slug" block)
+    session=$(crew_term_field "$slug" session)
+    crew_backend_run "$slug" backend_pane_read "$session" "$pane" "$lines"
 }
 
 crew_send() {
@@ -2211,12 +2514,34 @@ inbox_ack_one() {
 }
 
 # --- backend seam -----------------------------------------------------------
-# All session-backend interactions go through backend_* wrappers so a future
-# backend (tmux, zellij, ...) can be added by implementing these cases without
-# touching the command functions. Only "herdr" is implemented today.
+# All session-backend interactions go through backend_* wrappers so a backend
+# can be added by implementing these cases without touching the command
+# functions. Crews run under "herdr" (legacy) or "hc" (herdr-core); which one
+# is selected per crew from its meta `backend=` field, and defaults to what the
+# current environment says.
+#
+# The primary is NOT a crew: where the supervisor lives comes from
+# `.agent-kit/primary` (backend=rex|hc|herdr) and is dispatched by primary_wake,
+# never from backend_kind. That split is what keeps a Rex primary wakeable by
+# hc crews.
 
+# Which runtime runs crews for this invocation. An explicit AK_BACKEND wins,
+# then the terminal ak runs inside, then the legacy herdr default (kept until
+# the runtime is fully migrated; a plain shell and a Rex block both land here).
 backend_kind() {
-    printf '%s' "${AK_BACKEND:-herdr}"
+    if [ -n "${AK_BACKEND:-}" ]; then
+        printf '%s' "$AK_BACKEND"
+        return 0
+    fi
+    if [ -n "${HC_TERMINAL_ID:-}" ]; then
+        printf 'hc'
+        return 0
+    fi
+    if [ -n "${HERDR_PANE_ID:-}" ]; then
+        printf 'herdr'
+        return 0
+    fi
+    printf 'herdr'
 }
 
 backend_require() {
@@ -2224,10 +2549,85 @@ backend_require() {
     herdr)
         need herdr >/dev/null
         ;;
+    hc)
+        need hc >/dev/null
+        ;;
     *)
-        printf 'unsupported AK_BACKEND: %s (only "herdr" is implemented)\n' "$(backend_kind)" >&2
+        printf 'unsupported AK_BACKEND: %s (crew runtimes: "herdr", "hc"; "rex" is a primary-injector backend, not a crew runtime)\n' "$(backend_kind)" >&2
         exit 1
         ;;
+    esac
+}
+
+# The address of the terminal ak is running inside, for the selected backend.
+# Empty in a plain shell: hc can drive terminals from outside one, so this is
+# an identity, not a requirement.
+backend_self_target() {
+    case "$(backend_kind)" in
+    hc) printf '%s' "${HC_TERMINAL_ID:-}" ;;
+    herdr) printf '%s' "${HERDR_PANE_ID:-}" ;;
+    esac
+}
+
+# Whether backend_pane_send already submits the text (hc pastes AND presses
+# Enter in one call), in which case callers must not press Enter again.
+backend_send_includes_submit() {
+    [ "$(backend_kind)" = hc ]
+}
+
+# Start a crew terminal and set TERM_CREATED_{SESSION,WINDOW,BLOCK,AGENT_KIND}
+# for the caller. $1 is the slug, $2 the worktree, the rest is the crew command
+# as one shell string (the same contract AK_CREW_COMMAND has always had).
+backend_spawn_crew() {
+    spawn_slug=$1
+    spawn_cwd=$2
+    shift 2
+    spawn_cmd=$*
+    TERM_CREATED_SESSION=
+    TERM_CREATED_WINDOW=
+    TERM_CREATED_BLOCK=
+    TERM_CREATED_AGENT_KIND=
+    case "$(backend_kind)" in
+    herdr)
+        AK_TAB_AGENT_NAME="${AK_TAB_AGENT_NAME:-}" herdr_tab_create "crew-$spawn_slug" "$spawn_cwd" "$spawn_cmd"
+        TERM_CREATED_SESSION=$HERDR_CREATED_SESSION
+        TERM_CREATED_WINDOW=$HERDR_CREATED_TAB
+        TERM_CREATED_BLOCK=$HERDR_CREATED_PANE
+        TERM_CREATED_AGENT_KIND=${HERDR_CREATED_AGENT_KIND:-}
+        ;;
+    hc)
+        [ -d "$spawn_cwd" ] || {
+            printf 'cwd does not exist: %s\n' "$spawn_cwd" >&2
+            return 1
+        }
+        # --bg keeps the crew's screen off the caller's stdout. --keep leaves a
+        # shell in place if the program is lost (evidence survives, the command
+        # is never re-run). --no-parent/--no-notify keep hc out of ak's own
+        # wake contract: ak owns the lifecycle and the durable report, and hc
+        # must not type a second unrecorded report into a parent agent.
+        #
+        # The crew command is a shell string (AK_CREW_COMMAND), so it runs
+        # through `sh -c` exactly like herdr's `pane run` types it into a
+        # shell; hc still reports the program it ends up running as its
+        # foreground.
+        spawn_out=$(hc run --bg --name "crew-$spawn_slug" --cwd "$spawn_cwd" --json --no-parent --no-notify --keep -- sh -c "$spawn_cmd" 2>&1) || {
+            printf 'error: hc could not start the crew terminal: %s\n' "$spawn_out" >&2
+            return 1
+        }
+        TERM_CREATED_BLOCK=$(printf '%s' "$spawn_out" | jq -r '.address // empty' 2>/dev/null || true)
+        [ -n "$TERM_CREATED_BLOCK" ] || {
+            printf 'error: hc run did not report a terminal address: %s\n' "$spawn_out" >&2
+            return 1
+        }
+        # Label the terminal so supervision is a label lookup, not a guess from
+        # the terminal name.
+        hc label "$TERM_CREATED_BLOCK" "crew=$spawn_slug" >/dev/null 2>&1 || {
+            printf 'error: could not label hc terminal %s as crew=%s\n' "$TERM_CREATED_BLOCK" "$spawn_slug" >&2
+            return 1
+        }
+        printf 'created hc terminal %s (crew %s)\n' "$TERM_CREATED_BLOCK" "$spawn_slug"
+        ;;
+    *) backend_require ;;
     esac
 }
 
@@ -2317,6 +2717,69 @@ backend_wake() {
             ;;
         esac
         ;;
+    hc)
+        command -v hc >/dev/null 2>&1 || return 1
+        [ -n "$target" ] || {
+            printf 'error: no hc target to wake\n' >&2
+            return 1
+        }
+        status=$(backend_agent_status '' "$target")
+        case "$status" in
+        blocked)
+            # hc refuses a send to a blocked terminal unless --force, and a
+            # blocked agent is waiting for a person: never force it, escalate.
+            printf 'error: hc target %s is blocked (waiting for a person); hc refuses the wake without --force and ak never forces; escalate instead\n' "$target" >&2
+            return 1
+            ;;
+        agent_not_found | exited)
+            printf 'error: hc target %s is not a live agent (status: %s); not injecting\n' "$target" "$status" >&2
+            return 1
+            ;;
+        esac
+        before=$status
+        # hc send pastes the text AND presses Enter in one call, so there is no
+        # separate submit key to send (a second Enter would submit an empty
+        # line) and no raw-input fallback to take.
+        send_rc=0
+        send_out=$(hc send "$target" "$message" 2>&1) || send_rc=$?
+        if [ "$send_rc" != 0 ]; then
+            case "$send_rc" in
+            9) printf 'error: hc target %s is blocked; hc refused the send and ak will not force it\n' "$target" >&2 ;;
+            11) printf 'error: hc target %s has finished; not injecting\n' "$target" >&2 ;;
+            3) printf 'error: hc target %s was not found; not injecting\n' "$target" >&2 ;;
+            *) printf 'error: wake send failed for hc target %s (exit %s): %s\n' "$target" "$send_rc" "$send_out" >&2 ;;
+            esac
+            return 1
+        fi
+        # `hc wait <t>` waits for the turn to END (up to its timeout), so it
+        # cannot prove acceptance promptly; the acceptance check ak needs is a
+        # bounded status poll. hc send already submitted, so there is nothing to
+        # re-press - an agent that never leaves its idle state is reported
+        # unconfirmed rather than nudged.
+        elapsed=0
+        while :; do
+            status=$(backend_agent_status '' "$target")
+            case "$status" in
+            working | blocked | error) return 0 ;;
+            done)
+                # A turn that started and finished inside the poll window is
+                # acceptance; a target that was already done and stayed done
+                # is not provable either way, so it keeps failing closed.
+                [ "$before" = done ] || return 0
+                ;;
+            agent_not_found | exited)
+                printf 'error: hc target %s vanished while the wake was being submitted (last status: %s)\n' "$target" "$status" >&2
+                return 1
+                ;;
+            esac
+            if [ "$elapsed" -ge "${AK_WAKE_ACCEPT_TIMEOUT:-8000}" ]; then
+                printf 'error: wake was submitted to hc target %s but no turn was observed within %sms (not confirmed accepted)\n' "$target" "${AK_WAKE_ACCEPT_TIMEOUT:-8000}" >&2
+                return 2
+            fi
+            sleep 0.5
+            elapsed=$((elapsed + 500))
+        done
+        ;;
     *) backend_require ;;
     esac
 }
@@ -2327,6 +2790,7 @@ backend_pane_read() {
     lines=$3
     case "$(backend_kind)" in
     herdr) herdr pane read "$pane" --source recent --lines "$lines" --session "$session" ;;
+    hc) hc read --lines "$lines" "$pane" ;;
     *) backend_require ;;
     esac
 }
@@ -2340,6 +2804,7 @@ backend_pane_send() {
         herdr pane send-text "$pane" "$message" --session "$session" || return 1
         backend_pane_submit "$session" "$pane" || return 1
         ;;
+    hc) hc send "$pane" "$message" >/dev/null 2>&1 ;;
     *) backend_require ;;
     esac
 }
@@ -2350,6 +2815,11 @@ backend_pane_submit() {
     pane=$2
     case "$(backend_kind)" in
     herdr) herdr pane send-keys "$pane" enter --session "$session" ;;
+    hc)
+        # hc send already submitted; pressing Enter again would submit an empty
+        # line. Callers check backend_send_includes_submit before nudging.
+        return 0
+        ;;
     *) backend_require ;;
     esac
 }
@@ -2379,6 +2849,33 @@ backend_agent_status() {
         [ -n "$status" ] || status=unknown
         printf '%s\n' "$status"
         ;;
+    hc)
+        [ -n "$pane" ] && command -v hc >/dev/null 2>&1 || {
+            printf 'unknown'
+            return 0
+        }
+        # hc's states are live|finished plus the program's own OSC 7501 report
+        # (idle/working/done/blocked/error; plain programs report none). ak's
+        # vocabulary keeps its own words and adds `exited` for a finished
+        # terminal, so callers match on one set of statuses per backend.
+        get_out=$(hc get "$pane" --json 2>&1) || {
+            case "$get_out" in
+            *not_found*) printf 'agent_not_found\n' ;;
+            *) printf 'unknown\n' ;;
+            esac
+            return 0
+        }
+        get_state=$(printf '%s' "$get_out" | jq -r '.state // empty' 2>/dev/null || true)
+        [ "$get_state" = finished ] && {
+            printf 'exited\n'
+            return 0
+        }
+        status=$(printf '%s' "$get_out" | jq -r '.status // empty' 2>/dev/null || true)
+        case "$status" in
+        idle | working | blocked | done | error) printf '%s\n' "$status" ;;
+        *) printf 'unknown\n' ;;
+        esac
+        ;;
     *) printf 'unknown' ;;
     esac
 }
@@ -2388,6 +2885,20 @@ backend_tab_close() {
     tab=$2
     case "$(backend_kind)" in
     herdr) herdr tab close "$tab" --session "$session" >/dev/null 2>&1 ;;
+    hc)
+        command -v hc >/dev/null 2>&1 || return 1
+        hc kill "$tab" >/dev/null 2>&1 || true
+        hc label "$tab" crew= >/dev/null 2>&1 || true
+        hc rm "$tab" >/dev/null 2>&1 || true
+        i=0
+        while [ "$i" -lt 20 ]; do
+            hc get "$tab" >/dev/null 2>&1 || return 0
+            i=$((i + 1))
+            sleep 0.25
+        done
+        printf 'error: hc terminal %s still resolves after kill/rm\n' "$tab" >&2
+        return 1
+        ;;
     *) backend_require ;;
     esac
 }
@@ -2439,6 +2950,9 @@ ak_whoami() {
         if primary_target >/dev/null 2>&1; then
             printf 'primary_target: %s\n' "$(primary_target)"
             printf 'primary_session: %s\n' "$(primary_session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")"
+            printf 'primary_backend: %s\n' "$(primary_backend 2>/dev/null || printf herdr)"
+            pendpoint=$(primary_endpoint 2>/dev/null || true)
+            [ -z "$pendpoint" ] || printf 'primary_endpoint: %s\n' "$pendpoint"
         else
             printf 'primary_target: (not registered; run ak primary-set)\n'
         fi
@@ -2587,6 +3101,10 @@ ak_reply() {
     proot=$(role_field "$marker" primary_repo)
     psession=$(primary_field_at "$proot" session 2>/dev/null || role_field "$marker" primary_session)
     ptarget=$(primary_field_at "$proot" target 2>/dev/null || role_field "$marker" primary_target)
+    pbackend=$(primary_field_at "$proot" backend 2>/dev/null || true)
+    [ -n "$pbackend" ] || pbackend=$(role_field "$marker" primary_backend 2>/dev/null || true)
+    [ -n "$pbackend" ] || pbackend=herdr
+    pendpoint=$(primary_field_at "$proot" endpoint 2>/dev/null || true)
     inject=$(primary_field_at "$proot" inject 2>/dev/null || printf 1)
     chat_append "$proot" "$slug" worker "$msg"
     framed=$(frame_message "$slug" "$msg")
@@ -2605,7 +3123,7 @@ ak_reply() {
         printf 'error: primary registration has no target; the reply was logged for %s but not delivered\n' "$slug" >&2
         exit 1
     elif [ -n "$ptarget" ]; then
-        if backend_wake "$psession" "$ptarget" "$framed"; then
+        if primary_wake "$pbackend" "$psession" "$ptarget" "$framed" "$pendpoint"; then
             printf 'replied to primary and sent wake: %s\n' "$slug"
         else
             rc=$?
@@ -2714,6 +3232,8 @@ crew_report_core() {
     session=$(primary_field_at "$root" session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")
     inject=$(primary_field_at "$root" inject 2>/dev/null || printf 1)
     target=$(primary_field_at "$root" target 2>/dev/null || true)
+    pbackend=$(primary_field_at "$root" backend 2>/dev/null || printf herdr)
+    pendpoint=$(primary_field_at "$root" endpoint 2>/dev/null || true)
     framed=$(frame_message "$slug" "$message")
     if [ -n "${AK_DEBUG_WAKE:-}" ]; then
         mkdir -p "$(dirname "$AK_DEBUG_WAKE")"
@@ -2729,7 +3249,7 @@ crew_report_core() {
             printf 'error: primary registration %s has no target; the report for crew %s was written but NOT delivered\n' "$root/.agent-kit/primary" "$slug" >&2
             wake_rc=1
         elif [ -n "$target" ]; then
-            if backend_wake "$session" "$target" "$framed"; then
+            if primary_wake "$pbackend" "$session" "$target" "$framed" "$pendpoint"; then
                 :
             else
                 wake_rc=$?
