@@ -120,7 +120,7 @@ rc=$?
 set -e
 printf '%s\n' "$out"
 [ "$rc" -ne 0 ] || { echo "FAIL: dead wake returned exit 0" >&2; exit 1; }
-printf '%s\n' "$out" | grep -q 'no agent registered' || { echo "FAIL: missing 'no agent registered' message" >&2; exit 1; }
+printf '%s\n' "$out" | grep -q 'not a live agent' || { echo "FAIL: missing 'not a live agent' refusal message" >&2; exit 1; }
 grep -q '^undelivered_at=' "$tmp/.agent-kit/crew/$slug/state" || { echo "FAIL: undelivered_at not recorded" >&2; exit 1; }
 
 echo "P0 wake-acceptance verification: PASS"

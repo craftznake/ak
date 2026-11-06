@@ -66,6 +66,10 @@ Environment:
   AK_WAKE_ACCEPT_TIMEOUT max ms to wait for a woken agent to enter the working
                          state before a wake is reported unconfirmed
                          (default: 8000)
+  AK_WAKE_RAW_FALLBACK  set to 1 to allow a wake to type into a target that is
+                         not a live agent (refused by default: raw pane input
+                         cannot be confirmed and types into whatever program
+                         holds the target)
   AK_INBOX_GRACE_SECS   seconds between re-ring attempts for an unacked
                          ack-required inbox record (default: 90)
   AK_INBOX_RING_MAX     max doorbell ring attempts before escalation
@@ -714,11 +718,20 @@ primary_notify() {
     [ "${AK_NO_WAKE:-0}" = 1 ] && return 0
     [ "$(primary_inject 2>/dev/null || printf 1)" = 1 ] || return 0
     target=$(primary_target 2>/dev/null || true)
-    [ -n "$target" ] || return 0
-    # Fire-and-forget wake via the backend seam. For herdr this submits via the
-    # agent surface (honoring bracketed-paste) and falls back to raw pane input
-    # for a plain shell pane.
-    backend_wake "$session" "$target" "$message" >/dev/null 2>&1 || true
+    if [ -z "$target" ]; then
+        # A registration file with no target is a broken registration, not
+        # "no primary": say so instead of skipping the wake silently.
+        [ -f "$(primary_path)" ] || return 0
+        printf 'error: primary registration %s has no target; the wake was not delivered\n' "$(primary_path)" >&2
+        return 1
+    fi
+    # Fire-and-forget wake via the backend seam. Errors are NOT suppressed:
+    # a wake that could not be delivered must be visible to the caller.
+    if ! backend_wake "$session" "$target" "$message"; then
+        rc=$?
+        printf 'error: primary wake failed for target %s (exit %s); the message was not delivered\n' "$target" "$rc" >&2
+        return "$rc"
+    fi
 }
 
 crew_base() {
@@ -2279,7 +2292,19 @@ backend_wake() {
             return 0
             ;;
         *)
-            printf 'note: no agent registered at target %s (status: %s); using raw pane input fallback\n' "$target" "$status" >&2
+            # Raw pane input is not a wake: it types into whatever program
+            # happens to hold the target and cannot be confirmed. It runs here
+            # only when the caller opts in explicitly. Before that gate it ran
+            # on any unverified target, pasted a crew report into an nvim
+            # buffer editing a terraform file in a staging checkout and still
+            # returned success - a false delivered report, plus keystrokes in
+            # an unrelated program.
+            if [ "${AK_WAKE_RAW_FALLBACK:-0}" != 1 ]; then
+                printf 'error: primary target %s is not a live agent (status: %s); refusing raw pane input\n' "$target" "$status" >&2
+                printf 'error: raw pane wake is opt-in and disabled (set AK_WAKE_RAW_FALLBACK=1 to allow it); recording the wake as undelivered\n' >&2
+                return 1
+            fi
+            printf 'warning: raw pane wake fallback explicitly enabled (AK_WAKE_RAW_FALLBACK=1); typing into %s (status: %s) with no agent to confirm against\n' "$target" "$status" >&2
             if ! herdr pane send-text "$target" "$message" --session "$session" >/dev/null 2>&1; then
                 printf 'error: raw pane wake send failed for target %s (no agent registered)\n' "$target" >&2
                 return 1
@@ -2573,6 +2598,12 @@ ak_reply() {
         printf 'replied (logged to chat); wake disabled via AK_NO_WAKE\n'
     elif [ "${inject:-1}" != 1 ]; then
         printf 'replied (logged to chat); primary wake disabled in registration\n'
+    elif [ -z "$ptarget" ] && [ -f "$proot/.agent-kit/primary" ]; then
+        # A registration file with no target cannot wake anyone: record the
+        # miss instead of exiting green with an unread reply.
+        mark_wake_undelivered "$proot" "$slug"
+        printf 'error: primary registration has no target; the reply was logged for %s but not delivered\n' "$slug" >&2
+        exit 1
     elif [ -n "$ptarget" ]; then
         if backend_wake "$psession" "$ptarget" "$framed"; then
             printf 'replied to primary and sent wake: %s\n' "$slug"
@@ -2690,13 +2721,21 @@ crew_report_core() {
     fi
     backend_notify "$session" "agent-kit crew update" "$framed"
     wake_rc=0
-    if [ "${AK_NO_WAKE:-0}" != 1 ] && [ "${inject:-1}" = 1 ] && [ -n "$target" ]; then
-        if backend_wake "$session" "$target" "$framed"; then
-            :
-        else
-            wake_rc=$?
+    if [ "${AK_NO_WAKE:-0}" != 1 ] && [ "${inject:-1}" = 1 ]; then
+        if [ -z "$target" ] && [ -f "$root/.agent-kit/primary" ]; then
+            # A registration file with no target cannot wake anyone: record the
+            # miss instead of exiting green with an unread report.
             mark_wake_undelivered "$root" "$slug"
-            printf 'error: report for crew %s was written but the primary wake was NOT delivered (exit %s); see above\n' "$slug" "$wake_rc" >&2
+            printf 'error: primary registration %s has no target; the report for crew %s was written but NOT delivered\n' "$root/.agent-kit/primary" "$slug" >&2
+            wake_rc=1
+        elif [ -n "$target" ]; then
+            if backend_wake "$session" "$target" "$framed"; then
+                :
+            else
+                wake_rc=$?
+                mark_wake_undelivered "$root" "$slug"
+                printf 'error: report for crew %s was written but the primary wake was NOT delivered (exit %s); see above\n' "$slug" "$wake_rc" >&2
+            fi
         fi
     fi
     printf 'crew reported: %s\n' "$slug"

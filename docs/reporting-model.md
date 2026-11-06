@@ -4,13 +4,13 @@ Crew reporting is push-first, not poll-first.
 
 ## Setup
 
-Run this once from the primary agent's Herdr tab:
+Run this once from the primary agent's own terminal:
 
 ```sh
 ak primary-set
 ```
 
-This records the primary Herdr target in `.agent-kit/primary`. By default crew reports wake the primary by sending the report message into the registered agent/pane. This avoids a blocking wait loop while still letting crews trigger the next primary-agent turn. `primary-set` validates explicit Herdr targets and refuses known crew slugs/panes so a crew cannot accidentally register itself as the primary.
+This records where the primary lives so crew reports can wake it. By default crew reports wake the primary by sending the report message into the registered agent. This avoids a blocking wait loop while still letting crews trigger the next primary-agent turn. `primary-set` validates explicit targets and refuses known crew slugs/targets so a crew cannot accidentally register itself as the primary.
 
 If you want inbox/notification-only behavior, opt out:
 
@@ -51,18 +51,28 @@ Both go through the same core. That command:
 - writes `.agent-kit/crew/<slug>/report.md` (with a unique report id)
 - appends `.agent-kit/inbox/<timestamp>-<id>-<slug>.md` (unique, never overwritten)
 - transitions the authoritative lifecycle state `running -> reported` (idempotent for repeated reports; a `done` or `failed` crew rejects the report)
-- shows a Herdr notification when available (`AK_NO_NOTIFY=1` disables it)
-- wakes the registered primary agent by sending the framed summary into its Herdr target (`AK_NO_WAKE=1` disables this per command)
+- shows a backend notification when available (`AK_NO_NOTIFY=1` disables it)
+- wakes the registered primary by sending the framed summary to its target (`AK_NO_WAKE=1` disables this per command)
 
-The wake is built on commands that exist in herdr 0.7.3. It probes the target's agent status first; where an agent surface is available it submits the summary via `herdr agent send <target> <message>` (literal text honoring the pane's bracketed-paste mode) plus an explicit `pane send-keys <target> enter`, then confirms acceptance by waiting for the agent to enter the `working` state with `herdr agent wait <target> --status working --timeout <AK_WAKE_ACCEPT_TIMEOUT>` (default 8000ms). A plain non-agent shell pane falls back to raw `pane send-text` + Enter, and that fallback is logged (no agent to confirm against).
+The wake goes through the backend seam in `ak`, which owns three things: the target must be **resolvable**, it must be **proven to be a live agent**, and the result must be **confirmed** where the backend can confirm it. Only an agent target is ever typed at.
 
-A wake is no longer fire-and-forget. `ak done` / `ak reply` / `crew-report` report a failed wake on stderr, exit non-zero, and record a single authoritative `undelivered_at=<ts>` in `.agent-kit/crew/<slug>/state` (last-wins, never duplicated) so the primary can discover the miss without watching stderr. The durable artifacts (`report.md`, inbox, `chat.log`, `state`) are always written **before** the wake is attempted, so a lost wake never loses a report. Two distinct failure messages are kept separate: "no agent registered at target" (no agent surface; raw fallback engaged and the pane send failed) and "submitted but not confirmed accepted" (the text and Enter reached the pane but the agent did not enter `working` within `AK_WAKE_ACCEPT_TIMEOUT`). Worker-authored text is flattened to one line and prefixed `[crew <slug>]` before it reaches the primary, so it can never masquerade as a user turn.
+Where an agent surface is available the summary is submitted as a full agent turn (`herdr agent prompt` on herdr 0.9, or legacy `herdr agent send` plus an explicit Enter on older herdr), then acceptance is confirmed by waiting for the agent to enter the `working` state within `AK_WAKE_ACCEPT_TIMEOUT` (default 8000ms). How each backend submits and what it can honestly confirm is backend-specific; `docs/roles-model.md` owns that split.
 
-`AK_NO_WAKE=1` disables the wake for `ak done` / `ak reply` / `crew-report`; the artifacts are still written and those commands still exit 0. `AK_NO_NOTIFY=1` disables the Herdr notification.
+### Raw pane input is refused, not fallback
+
+A wake must never type into a target that cannot be proven to be a live agent. ak used to do exactly that: when the agent probe returned `agent_not_found` it fell back to raw `pane send-text` + Enter and **returned success**. A stale registration pointed at a pane whose agent had gone away and whose program was `nvim` editing a terraform file in a staging checkout; `ak done` pasted the report into that buffer and exited 0. Nothing reached the primary, nothing recorded `undelivered_at`, and the failure was invisible except for a one-line `note:`.
+
+So the fallback is now **opt-in and off by default**. With `AK_WAKE_RAW_FALLBACK=1` unset, a target that is not a live agent is a hard wake failure: ak prints an error naming the target and its probe status, returns non-zero, and the normal undelivered path records `undelivered_at` in the crew `state` file. No keystrokes go anywhere. Setting `AK_WAKE_RAW_FALLBACK=1` restores the old behaviour deliberately, with a warning printed first, for a genuinely non-agent pane the operator wants typed at.
+
+The same rule applies to a registration that has a `target=` line but no value, or one whose target no longer resolves: `primary_notify`, `ak done`, and `ak reply` warn and record `undelivered_at` instead of silently skipping the wake. A stale registration is a broken wake path, not an absent one.
+
+A wake is no longer fire-and-forget. `ak done` / `ak reply` / `crew-report` report a failed wake on stderr, exit non-zero, and record a single authoritative `undelivered_at=<ts>` in `.agent-kit/crew/<slug>/state` (last-wins, never duplicated) so the primary can discover the miss without watching stderr. The durable artifacts (`report.md`, inbox, `chat.log`, `state`) are always written **before** the wake is attempted, so a lost wake never loses a report. Failure messages stay distinct: "target is not a live agent" (refused, nothing typed), "no agent registered at target" (the raw fallback was explicitly enabled and the pane send failed), "submitted but not confirmed accepted" (the text and Enter reached the target but the agent did not enter `working` within `AK_WAKE_ACCEPT_TIMEOUT`), and "target not resolvable" (the recorded backend cannot find the target at all). Worker-authored text is flattened to one line and prefixed `[crew <slug>]` before it reaches the primary, so it can never masquerade as a user turn.
+
+`AK_NO_WAKE=1` disables the wake for `ak done` / `ak reply` / `crew-report`; the artifacts are still written and those commands still exit 0. `AK_NO_NOTIFY=1` disables the backend notification. `AK_WAKE_RAW_FALLBACK=1` allows raw pane input into a target that is not a live agent, and is the only way to get that behaviour.
 
 A mid-task note that must not end the crew is recorded with `ak crew-report --note <slug> "..."`: it appends to the crew `notes.md` and the chat transcript without flipping lifecycle state or waking the primary.
 
-If no primary is registered, the command still writes the report and inbox entry and exits 0; there is simply no wake to attempt.
+If no primary is registered at all, the command still writes the report and inbox entry and exits 0; there is simply no wake to attempt. A registration file that exists but names no resolvable target is different: that is a broken wake path and it is reported and recorded as undelivered.
 
 ## Cleanup remains separate
 
