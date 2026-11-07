@@ -1,48 +1,45 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
 // delegation-guard: a mechanical nudge/escalation for the DIRECT/DELEGATE
-// delegation gate documented in shared.md / docs/primary-agent-model.md /
-// docs/deterministic-workflow.md. That gate is prose-only today, so nothing
-// stops a primary agent from quietly doing multi-file investigative or
-// implementation work itself instead of spawning a crew via
-// `ak crew-spawn`.
+// delegation gate documented in shared.md. That gate is prose-only today, so
+// nothing stops a primary agent from quietly doing multi-file investigative or
+// implementation work itself instead of spawning a crew via `ak spawn`.
 //
-// The gate is a PRIMARY-only concept (docs/roles-model.md): a worker crew is
-// already the delegated unit of work and is expected to read/grep/bash its
-// way through its brief without further self-delegation. So this extension
-// detects the worker role marker (`.agent-kit/role` with `role=worker`,
-// written by `ak crew-spawn` into the crew's worktree) at session start and
-// fully disables itself for worker sessions - no counting, no reminders, no
-// status. Primary sessions (the common/default case: no marker found) keep
-// the existing soft/hard nudge behavior unchanged.
+// The gate is a PRIMARY-only concept: a crew is already the delegated unit of
+// work and is expected to read/grep/bash its way through its brief without
+// further self-delegation. So this extension detects the crew marker
+// (`.ak-crew` at the worktree root, or AK_CREW; `ak spawn` writes the marker)
+// at session start and fully disables itself for crew sessions - no counting,
+// no reminders, no status. Primary sessions (the common/default case: no
+// marker found) keep the existing soft/hard nudge behavior unchanged.
 //
 // This extension tracks a rolling count of "investigative" tool calls
 // (read, grep, find, ls, and bash/powershell commands that look like
 // grep/rg/find/ls/cat/head/tail/git-log-ish inspection) since the last
-// crew-spawn-shaped bash/powershell call or the last assistant message that
+// `ak spawn`-shaped bash/powershell call or the last assistant message that
 // contained an explicit `DIRECT` whitelist-reason justification.
 //
 // - Crossing a soft threshold injects a steering reminder message (not a
-//   block) suggesting `ak crew-spawn`.
+//   block) suggesting `ak spawn`.
 // - Crossing a hard threshold shows a confirm dialog (TUI/RPC only) asking
 //   whether to keep going DIRECT or delegate now, and reflects the answer
 //   back into the session as a steering message. In modes without UI
 //   (print/json) the hard threshold instead sends a stronger reminder.
-// - A successful crew-spawn-shaped bash/powershell call, or an assistant
+// - A successful `ak spawn`-shaped bash/powershell call, or an assistant
 //   message containing the literal word "DIRECT", fully resets the counters.
 //
 // This never blocks a tool call. It only injects messages / asks a
 // dismissable question, so a truly-DIRECT tiny task is never hard-stopped.
 //
-// Config (env vars, read once at extension load; documented in
-// docs/delegation-guard.md):
+// Config (env vars, read once at extension load; documented here and in
+// shared.md):
 //   AK_DELEGATION_GUARD=0                    disable entirely (no-op)
 //   AK_DELEGATION_GUARD_SOFT_THRESHOLD=<n>    default 6
 //   AK_DELEGATION_GUARD_HARD_THRESHOLD=<n>    default 12 (must be > soft)
 //
-// Known limitations (see docs/delegation-guard.md for full notes):
+// Known limitations:
 //   - Counters are per-process/session-start; they reset on /new, /resume,
 //     /fork, and /reload rather than being reconstructed from session
 //     history. A resumed session that was already deep in investigation
@@ -50,7 +47,7 @@ import type { ExtensionAPI, ToolResultEvent } from "@earendil-works/pi-coding-ag
 //   - "Investigative" detection is a regex heuristic on bash/powershell
 //     commands; it can under- or over-count edge cases.
 
-const CREW_SPAWN_RE = /(^|[/\s])(bin\/ak|ak)\s+crew-spawn\b/;
+const CREW_SPAWN_RE = /(^|[/\s])(bin\/ak|ak)\s+spawn\b/;
 const INVESTIGATIVE_SHELL_RE = /\b(grep|rg|ag|find|ls|cat|head|tail|wc|git\s+(log|diff|show|blame))\b/i;
 const DIRECT_JUSTIFICATION_RE = /\bDIRECT\b/;
 
@@ -81,22 +78,15 @@ function isCrewSpawnToolResult(event: ToolResultEvent): boolean {
     return CREW_SPAWN_RE.test(command);
 }
 
-// Mirrors bin/ak's is_worker(): a checkout is a worker iff
-// `<repo_root>/.agent-kit/role` exists and contains `role=worker`. Walk up
-// from cwd looking for `.agent-kit/role` (worktree root, the common case),
-// stopping at a repo boundary (`.git` or `.jj`) or the filesystem root.
-function isWorkerCwd(cwd: string): boolean {
+// Mirrors bin/ak's crew detection: a checkout is a crew iff AK_CREW names
+// one, or a `.ak-crew` marker (written by `ak spawn`) sits at or above cwd.
+// Walk up from cwd (worktree root, the common case), stopping at a repo
+// boundary (`.git` or `.jj`) or the filesystem root.
+function isCrewCwd(cwd: string): boolean {
+    if ((process.env.AK_CREW ?? "").trim() !== "") return true;
     let dir = cwd;
     for (let i = 0; i < 64; i++) {
-        const markerPath = join(dir, ".agent-kit", "role");
-        if (existsSync(markerPath)) {
-            try {
-                const content = readFileSync(markerPath, "utf8");
-                return /^role=worker$/m.test(content);
-            } catch {
-                return false;
-            }
-        }
+        if (existsSync(join(dir, ".ak-crew"))) return true;
         if (existsSync(join(dir, ".git")) || existsSync(join(dir, ".jj"))) return false;
         const parent = dirname(dir);
         if (parent === dir) return false;
@@ -129,12 +119,12 @@ export default function delegationGuard(pi: ExtensionAPI) {
     let nextSoftAt = softThreshold;
     let nextHardAt = hardThreshold;
     let confirmInFlight = false;
-    // Determined at session_start from the worker role marker
-    // (.agent-kit/role). Worker sessions are the delegated unit of work and
-    // are expected to run to completion without further self-delegation
-    // nudges, so the guard fully disables itself for them. Defaults to
-    // false (primary behavior) until the first session_start resolves it.
-    let isWorker = false;
+    // Determined at session_start from the crew marker (`.ak-crew` or
+    // AK_CREW). Crew sessions are the delegated unit of work and are expected
+    // to run to completion without further self-delegation nudges, so the
+    // guard fully disables itself for them. Defaults to false (primary
+    // behavior) until the first session_start resolves it.
+    let isCrew = false;
 
     function resetCounters() {
         sinceReset = 0;
@@ -146,25 +136,25 @@ export default function delegationGuard(pi: ExtensionAPI) {
         if (!ctx.hasUI) return;
         ctx.ui.setStatus(
             "delegation-guard",
-            !isWorker && sinceReset > 0 ? `delegation-gate: ${sinceReset}/${nextHardAt}` : undefined,
+            !isCrew && sinceReset > 0 ? `delegation-gate: ${sinceReset}/${nextHardAt}` : undefined,
         );
     }
 
     pi.on("session_start", (_event, ctx) => {
-        isWorker = isWorkerCwd(ctx.cwd ?? process.cwd());
+        isCrew = isCrewCwd(ctx.cwd ?? process.cwd());
         resetCounters();
         updateStatus(ctx);
     });
 
     pi.on("message_end", (event) => {
-        if (isWorker) return;
+        if (isCrew) return;
         if (DIRECT_JUSTIFICATION_RE.test(extractAssistantText(event.message))) {
             resetCounters();
         }
     });
 
     pi.on("tool_result", async (event, ctx) => {
-        if (isWorker) return;
+        if (isCrew) return;
         if (isCrewSpawnToolResult(event)) {
             if (!event.isError) resetCounters();
             updateStatus(ctx);
@@ -183,8 +173,8 @@ export default function delegationGuard(pi: ExtensionAPI) {
                 try {
                     const keepGoing = await ctx.ui.confirm(
                         "Delegation gate",
-                        `${sinceReset} investigative tool calls since the last crew-spawn or DIRECT justification. ` +
-                            "Keep working DIRECT? Choose No to delegate this to a crew via ak crew-spawn now.",
+                        `${sinceReset} investigative tool calls since the last ak spawn or DIRECT justification. ` +
+                            "Keep working DIRECT? Choose No to delegate this to a crew via ak spawn now.",
                     );
                     pi.sendMessage(
                         {
@@ -194,7 +184,7 @@ export default function delegationGuard(pi: ExtensionAPI) {
                                 ? "User confirmed continuing DIRECT past the delegation-gate hard threshold. " +
                                   "Proceed with the smallest correct change, and re-run the delegation gate if scope grows further."
                                 : "User chose to delegate at the delegation-gate hard threshold. Stop further direct " +
-                                  "investigation/implementation now and spawn a crew via `ak crew-spawn <slug> <brief>` " +
+                                  "investigation/implementation now and spawn a crew via `ak spawn <name> <brief-file>` " +
                                   "before continuing.",
                         },
                         { deliverAs: "steer" },
@@ -208,9 +198,9 @@ export default function delegationGuard(pi: ExtensionAPI) {
                         customType: "delegation-guard",
                         display: true,
                         content:
-                            `Delegation gate: ${sinceReset} investigative tool calls since the last crew-spawn or DIRECT ` +
+                            `Delegation gate: ${sinceReset} investigative tool calls since the last ak spawn or DIRECT ` +
                             "justification, well past the reminder threshold. Classify this DIRECT vs DELEGATE now: state " +
-                            "the whitelist reason if staying DIRECT, or spawn a crew via `ak crew-spawn <slug> <brief>`.",
+                            "the whitelist reason if staying DIRECT, or spawn a crew via `ak spawn <name> <brief-file>`.",
                     },
                     { deliverAs: "steer" },
                 );
@@ -223,8 +213,8 @@ export default function delegationGuard(pi: ExtensionAPI) {
                     display: true,
                     content:
                         `Delegation gate reminder: ${sinceReset} investigative tool calls (read/grep/find/bash search) ` +
-                        "since the last crew-spawn or DIRECT justification. Per shared.md's delegation gate, classify " +
-                        "this as DIRECT (state the whitelist reason) or DELEGATE now via `ak crew-spawn <slug> <brief>`.",
+                        "since the last ak spawn or DIRECT justification. Per shared.md's delegation gate, classify " +
+                        "this as DIRECT (state the whitelist reason) or DELEGATE now via `ak spawn <name> <brief-file>`.",
                 },
                 { deliverAs: "steer" },
             );
@@ -236,8 +226,8 @@ export default function delegationGuard(pi: ExtensionAPI) {
     pi.registerCommand("delegation-guard", {
         description: "Show or reset delegation-gate guard counters (usage: /delegation-guard [status|reset])",
         handler: async (args, ctx) => {
-            if (isWorker) {
-                ctx.ui.notify("Delegation-gate guard is disabled for worker sessions.", "info");
+            if (isCrew) {
+                ctx.ui.notify("Delegation-gate guard is disabled for crew sessions.", "info");
                 return;
             }
 

@@ -81,6 +81,20 @@ esac'
     esac
 }
 
+# Remove a symlink this repo used to install, once its source is gone, so a
+# deleted extension does not sit in the harness extension directory dangling.
+remove_stale_symlink() {
+    target_path=$1
+    [ -L "$target_path" ] || return 0
+    source_path=$(readlink "$target_path")
+    case $source_path in
+    "$repo_dir"/*)
+        rm -f "$target_path"
+        printf 'Removed stale symlink %s -> %s\n' "$target_path" "$source_path"
+        ;;
+    esac
+}
+
 mkdir -p "$HOME/.config/opencode" "$HOME/.claude/skills" "$HOME/.pi/agent/extensions" "$HOME/.pi/agent/skills" "$local_bin"
 
 install_symlink "$repo_dir/claude.md" "$HOME/.claude/CLAUDE.md"
@@ -90,8 +104,8 @@ install_symlink "$repo_dir/pi.md" "$HOME/.pi/agent/AGENTS.md"
 install_symlink "$repo_dir/shared.md" "$HOME/.pi/agent/shared.md"
 install_symlink "$repo_dir/extensions/pi/ak-context-file-imports.ts" "$HOME/.pi/agent/extensions/ak-context-file-imports.ts"
 install_symlink "$repo_dir/extensions/pi/delegation-guard.ts" "$HOME/.pi/agent/extensions/delegation-guard.ts"
-install_symlink "$repo_dir/extensions/pi/ak-phase-status.ts" "$HOME/.pi/agent/extensions/ak-phase-status.ts"
-install_symlink "$repo_dir/extensions/pi/crew-status.ts" "$HOME/.pi/agent/extensions/crew-status.ts"
+remove_stale_symlink "$HOME/.pi/agent/extensions/ak-phase-status.ts"
+remove_stale_symlink "$HOME/.pi/agent/extensions/crew-status.ts"
 install_symlink "$repo_dir/extensions/pi/agent-kit-bootstrap.ts" "$HOME/.pi/agent/extensions/agent-kit-bootstrap.ts"
 install_symlink "$repo_dir/extensions/pi/mcp-bridge" "$HOME/.pi/agent/extensions/mcp-bridge"
 install_symlink "$repo_dir/extensions/pi/ui.ts" "$HOME/.pi/agent/extensions/ui.ts"
@@ -161,4 +175,4 @@ PY
     fi
 fi
 
-printf 'Installed agent-kit symlinks. Restart agent harnesses and any shell that did not already have ~/.local/bin on PATH.\n'
+printf 'Installed ak symlinks. Restart agent harnesses and any shell that did not already have ~/.local/bin on PATH.\n'
