@@ -129,7 +129,9 @@ function readKeyValueFile(file: string): Record<string, string> {
 /** Primary token fields from `.agent-kit/primary` (written by `ak
  * primary-set`): `session_id=` (the registration's crew-scope token) and
  * `pi_session=` (the registering pi session's PI_SESSION_ID — the pi
- * process identity that owns the token).
+ * process identity that owns the token). `schema=ak-primary.v2` adds the
+ * primary's own `backend=` (`herdr`|`hc`|`rex`), `target=` and `endpoint=`;
+ * a v1 file is read as `backend=herdr`, which is what v1 meant.
  *
  * Read fresh on every collection tick — the primary may re-register
  * mid-session and the token changes, so it is never cached for the process
@@ -138,7 +140,14 @@ function readKeyValueFile(file: string): Record<string, string> {
 interface PrimaryToken {
     sessionId: string;
     piSessionId: string;
+    backend: string;
+    target?: string;
+    endpoint?: string;
 }
+
+/** The token schemas this panel understands. Both are read the same way; v2
+ * only adds fields, so an older panel would misread a v2 file as malformed. */
+const PRIMARY_SCHEMAS: ReadonlySet<string> = new Set(["ak-primary.v1", "ak-primary.v2"]);
 
 type PrimaryTokenRead = { status: "valid"; token: PrimaryToken } | { status: "unavailable" };
 
@@ -151,10 +160,19 @@ function readPrimaryToken(root: string): PrimaryTokenRead {
         return { status: "unavailable" };
     }
     const kv = parseKeyValue(text);
-    if (kv.schema !== "ak-primary.v1" || !kv.session_id) {
+    if (!PRIMARY_SCHEMAS.has(kv.schema) || !kv.session_id) {
         return { status: "unavailable" };
     }
-    return { status: "valid", token: { sessionId: kv.session_id, piSessionId: kv.pi_session ?? "" } };
+    return {
+        status: "valid",
+        token: {
+            sessionId: kv.session_id,
+            piSessionId: kv.pi_session ?? "",
+            backend: kv.backend || "herdr",
+            target: kv.target || undefined,
+            endpoint: kv.endpoint || undefined,
+        },
+    };
 }
 
 /** True iff this pi process is verifiably the one that registered the
