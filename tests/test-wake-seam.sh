@@ -8,6 +8,21 @@
 # and the crew-spawn guard that refuses to spawn into a runtime the caller is
 # not inside.
 #
+# Verified manually against the REAL Rex CLI (rex 0.0.1793645657-gd018d2, a
+# throwaway session created and killed by this crew, never the user's blocks):
+#   - `rex send -b <block>` accepts the payload on stdin (no positional text)
+#     and pastes it WITHOUT submitting; `rex send-key -b <block> enter`
+#     submits, and the command runs exactly once (no stray newline, no double
+#     submit).
+#   - `rex block inspect <block> --json` resolves a live block and exits 3 for
+#     a missing one.
+#   - `rex block call -b <block> program_status` returns
+#     {"records":[{"state":"done","app":"pi",...}]} for a pi agent and
+#     {"records":[]} for a plain shell - which is why an empty record counts as
+#     "not an agent" in bin/ak.
+# The automated suite below still uses stubs for Rex and Herdr so it needs no
+# live server (the one live block is hc, isolated by HC_SESSION).
+#
 # Everything is stubbed except one live hc block, which uses its own
 # HC_SESSION core (a separate server process) so it cannot touch the user's
 # terminals, and removes every terminal it created.
@@ -44,7 +59,14 @@ STUB
 
 cat >"$stub/rex" <<'STUB'
 #!/bin/sh
-printf '%s|%s\n' "${REX_SERVER:-}" "$*" >>"$REX_STUB_LOG"
+# bin/ak passes "-S <endpoint> --autostart=false" ahead of the command; log the
+# endpoint separately so the assertions can see both the selector and the call.
+rex_ep=
+if [ "$1" = "-S" ]; then
+    rex_ep=$2
+    shift 3
+fi
+printf '%s|%s\n' "$rex_ep" "$*" >>"$REX_STUB_LOG"
 case "$*" in
 "block inspect "*)
     [ "${REX_STUB_MISSING:-0}" = 1 ] && {
@@ -56,6 +78,7 @@ case "$*" in
 "block call -b "*" program_status")
     case "${REX_STUB_STATE:-done}" in
     none) printf '{"records":[{"state":"none"}]}\n' ;;
+    empty) printf '{"records":[]}\n' ;;
     *) printf '{"records":[{"state":"%s","app":"pi"}]}\n' "${REX_STUB_STATE:-done}" ;;
     esac
     ;;
@@ -202,8 +225,9 @@ mapfile_calls() { sed 's/^[^|]*|//' "$REX_STUB_LOG"; }
 [ "$(mapfile_calls | wc -l | tr -d ' ')" = 4 ] || { echo "FAIL: unexpected extra Rex calls" >&2; cat "$REX_STUB_LOG" >&2; exit 1; }
 [ "$(cat "$REX_STUB_STDIN")" = "[crew rexcrew] rex injector probe" ] || { echo "FAIL: Rex payload is not one framed line on stdin" >&2; exit 1; }
 grep -q 'text-delivery only' "$tmp/rex.out" || { echo "FAIL: Rex wake did not state that acceptance is unconfirmed" >&2; exit 1; }
-# The recorded endpoint is handed to the CLI when the caller has none.
-grep -q '^unix:///tmp/rex-stub.sock|' "$REX_STUB_LOG" || { echo "FAIL: registered endpoint did not reach the Rex CLI" >&2; exit 1; }
+# The recorded endpoint reaches the CLI as -S (verified against the real CLI:
+# the REX_SERVER environment variable is NOT a server selector).
+[ "$(sed -n '1p' "$REX_STUB_LOG" | cut -d'|' -f1)" = "unix:///tmp/rex-stub.sock" ] || { echo "FAIL: registered endpoint did not reach the Rex CLI as -S" >&2; cat "$REX_STUB_LOG" >&2; exit 1; }
 echo "rex-injector OK"
 
 echo "== 7. a Rex target proven not to be an agent is refused =="
@@ -222,6 +246,22 @@ printf '%s\n' "$out" | grep -q 'not a live agent' || { echo "FAIL: no non-agent 
 grep -q '^undelivered_at=' "$tmp/.agent-kit/crew/rexnone/state" || { echo "FAIL: undelivered_at not recorded for the Rex refusal" >&2; exit 1; }
 echo "rex-non-agent-refusal OK"
 
+echo "== 7b. a Rex target that reports NO program status is refused =="
+clear_env
+export REX_BLOCK=block:abcdef REX_SERVER=unix:///tmp/rex-stub.sock REX_STUB_STATE=empty
+export REX_STUB_LOG="$tmp/rex-norec.log" REX_STUB_STDIN="$tmp/rex-norec.stdin"
+mkcrew rexnorec rex block:abcdef
+printf 'schema=ak-primary.v2\nbackend=rex\nsession=session:1\ntarget=block:abcdef\nendpoint=unix:///tmp/rex-stub.sock\ninject=1\n' >"$tmp/.agent-kit/primary"
+set +e
+out=$(run "$AK" crew-report rexnorec "shell report probe" 2>&1)
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: empty program_status exited 0" >&2; exit 1; }
+printf '%s\n' "$out" | grep -q 'not a live agent' || { echo "FAIL: no empty-record refusal error" >&2; exit 1; }
+[ "$(grep -c 'send' "$REX_STUB_LOG" || true)" = 0 ] || { echo "FAIL: text was typed into a block with no agent record" >&2; exit 1; }
+grep -q '^undelivered_at=' "$tmp/.agent-kit/crew/rexnorec/state" || { echo "FAIL: undelivered_at not recorded for the empty-record refusal" >&2; exit 1; }
+echo "rex-no-status-refusal OK"
+
 echo "== 8. a Rex target that no longer resolves fails without typing =="
 clear_env
 export REX_BLOCK=block:gone REX_SERVER=unix:///tmp/rex-stub.sock REX_STUB_MISSING=1
@@ -233,7 +273,7 @@ out=$(run "$AK" crew-report rexgone "stale rex report" 2>&1)
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || { echo "FAIL: stale Rex target exited 0" >&2; exit 1; }
-printf '%s\n' "$out" | grep -q 'cannot be resolved' || { echo "FAIL: no stale-target error" >&2; exit 1; }
+printf '%s\n' "$out" | grep -q 'no longer exists' || { echo "FAIL: no stale-target error" >&2; exit 1; }
 [ "$(grep -c 'send' "$REX_STUB_LOG" || true)" = 0 ] || { echo "FAIL: text was typed at an unresolvable block" >&2; exit 1; }
 grep -q '^undelivered_at=' "$tmp/.agent-kit/crew/rexgone/state" || { echo "FAIL: undelivered_at not recorded for a stale Rex target" >&2; exit 1; }
 echo "rex-stale-target OK"

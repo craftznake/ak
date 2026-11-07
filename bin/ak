@@ -830,14 +830,18 @@ rex_bin() {
     command -v rex 2>/dev/null || return 1
 }
 
-# Run the Rex CLI, pointing it at a recorded endpoint when the caller's
-# environment does not already name one.
+# Run the Rex CLI, pointing it at a recorded endpoint when there is one.
+# `-S` is the server selector: verified against rex 0.0.1793645657 that the
+# REX_SERVER environment variable is not honoured by the client (a bogus value
+# still reaches the default server), while `-S <address>` selects it. Autostart
+# is disabled for an explicit endpoint so a stale address fails loudly instead
+# of starting a second, empty server at it.
 rex_call() {
     rex_ep=$1
     shift
     rex_cmd=$(rex_bin) || return 1
-    if [ -n "$rex_ep" ] && [ -z "${REX_SERVER:-}" ]; then
-        REX_SERVER=$rex_ep "$rex_cmd" "$@"
+    if [ -n "$rex_ep" ]; then
+        "$rex_cmd" -S "$rex_ep" --autostart=false "$@"
     else
         "$rex_cmd" "$@"
     fi
@@ -862,26 +866,30 @@ rex_wake() {
             printf 'error: rex not found (set REX_BIN_DIR or put rex on PATH); cannot wake Rex target %s\n' "$rex_target" >&2
             return 1
         }
-        if ! rex_call "$rex_endpoint" block inspect "$rex_target" --json >/dev/null 2>&1; then
-            printf 'error: primary Rex target %s cannot be resolved; the registration is stale and the wake was not delivered\n' "$rex_target" >&2
+        inspect_rc=0
+        inspect_out=$(rex_call "$rex_endpoint" block inspect "$rex_target" --json 2>&1) || inspect_rc=$?
+        if [ "$inspect_rc" != 0 ]; then
+            case "$inspect_rc" in
+            3) printf 'error: primary Rex target %s no longer exists; the registration is stale and the wake was not delivered\n' "$rex_target" >&2 ;;
+            4) printf 'error: cannot reach the Rex server recorded for the primary (%s); the registration is stale and the wake was not delivered\n' "${rex_endpoint:-default}" >&2 ;;
+            *) printf 'error: cannot resolve primary Rex target %s (exit %s): %s\n' "$rex_target" "$inspect_rc" "$inspect_out" >&2 ;;
+            esac
             return 1
         fi
         rex_status=$(rex_call "$rex_endpoint" block call -b "$rex_target" program_status 2>/dev/null | jq -r '(.records // [])[0].state // empty' 2>/dev/null || true)
         case "$rex_status" in
-        none)
-            # The block reports no program status: it is not an agent (a shell,
-            # an editor, ...). Typing a report into it is how a crew report
-            # ended up in an nvim buffer, so it takes the same explicit opt-in
-            # as the herdr raw-pane path.
+        '' | none)
+            # No program-status record (verified against rex 0.0.1793645657: a
+            # plain shell returns {"records":[]}) means the block's program is
+            # not an agent - a shell, an editor, anything that emits no OSC
+            # 7501. That is the nvim-in-a-staging-checkout case, so it takes the
+            # same explicit opt-in as the herdr raw-pane path.
             if [ "${AK_WAKE_RAW_FALLBACK:-0}" != 1 ]; then
-                printf 'error: primary Rex target %s is not a live agent (program_status: none); refusing to type into it\n' "$rex_target" >&2
+                printf 'error: primary Rex target %s is not a live agent (program_status: %s); refusing to type into it\n' "$rex_target" "${rex_status:-no report}" >&2
                 printf 'error: raw pane wake is opt-in and disabled (set AK_WAKE_RAW_FALLBACK=1 to allow it); recording the wake as undelivered\n' >&2
                 return 1
             fi
-            printf 'warning: raw pane wake fallback explicitly enabled (AK_WAKE_RAW_FALLBACK=1); typing into %s (program_status: none)\n' "$rex_target" >&2
-            ;;
-        '')
-            printf 'note: primary Rex target %s reported no program status; text delivery only, acceptance cannot be confirmed\n' "$rex_target" >&2
+            printf 'warning: raw pane wake fallback explicitly enabled (AK_WAKE_RAW_FALLBACK=1); typing into %s (program_status: %s)\n' "$rex_target" "${rex_status:-no report}" >&2
             ;;
         esac
         if ! printf '%s' "$rex_message" | rex_call "$rex_endpoint" send -b "$rex_target" >/dev/null 2>&1; then
