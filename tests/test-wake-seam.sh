@@ -101,15 +101,68 @@ git -C "$tmp" config user.name "ak wake seam test"
 git -C "$tmp" commit -q --allow-empty -m init
 
 # Every section controls its own environment; nothing leaks in from the
-# machine ak runs on.
+# machine ak runs on. BASE_PATH is captured once so repeated clear_env calls
+# cannot stack the stub directory onto PATH.
+BASE_PATH=${BASE_PATH:-$PATH}
 clear_env() {
     unset AK_BACKEND AK_WAKE_RAW_FALLBACK AK_NO_WAKE AK_HERDR_SESSION \
         HC_TERMINAL_ID HERDR_PANE_ID REX_BLOCK REX_SESSION REX_SERVER \
-        HERDR_STUB_STATUS REX_STUB_STATE REX_STUB_MISSING 2>/dev/null || true
-    export PATH="$stub:$PATH"
+        HERDR_STUB_STATUS REX_STUB_STATE REX_STUB_MISSING REX_STUB_LOG \
+        REX_STUB_STDIN REX_BIN_DIR HERDR_STUB_LOG 2>/dev/null || true
+    PATH="$stub:$BASE_PATH"
+    export PATH
     export AK_NO_NOTIFY=1 AK_WAKE_ACCEPT_TIMEOUT=500
 }
 run() { (cd "$tmp" && "$@"); }
+
+# The suite must not depend on whether the machine has a real herdr/rex
+# installed: the stub has to be what runs. Assert the tool the code will pick
+# resolves inside $stub, and that the stub actually recorded a call.
+assert_stub_tool() {
+    tool=$1
+    resolved=$(command -v "$tool" 2>/dev/null || true)
+    case "$resolved" in
+    "$stub"/*) : ;;
+    *)
+        echo "FAIL: test is not hermetic: $tool resolves to '${resolved:-nothing}', not the stub in $stub" >&2
+        exit 1
+        ;;
+    esac
+}
+assert_stub_used() {
+    log=$1
+    what=$2
+    [ -s "$log" ] || {
+        echo "FAIL: test is not hermetic: a real $what was reachable (stub log $log is empty)" >&2
+        exit 1
+    }
+}
+# Mirror of bin/ak's rex_bin() resolution (REX_BIN_DIR first, then PATH), so
+# the guard below checks exactly what the code under test will run.
+rex_resolved() {
+    if [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
+        printf '%s\n' "$REX_BIN_DIR/rex"
+        return 0
+    fi
+    command -v rex 2>/dev/null
+}
+# bin/ak prefers $REX_BIN_DIR/rex over PATH, so the stub directory is exported
+# there for every Rex section. Without this a host with a real rex installed
+# would run the real CLI against the stub's fake block ids and the suite would
+# fail (or, worse, pass for the wrong reason).
+stub_rex() {
+    export REX_BIN_DIR="$stub"
+    export REX_STUB_LOG="$tmp/rex.log" REX_STUB_STDIN="$tmp/rex.stdin"
+    [ "$(rex_resolved)" = "$stub/rex" ] || {
+        echo "FAIL: test is not hermetic: a real rex was reachable ($(rex_resolved))" >&2
+        exit 1
+    }
+    assert_stub_tool rex
+}
+stub_herdr() {
+    export HERDR_STUB_LOG="$tmp/herdr.log"
+    assert_stub_tool herdr
+}
 
 # A fixture crew with the given backend and terminal address, plus a primary
 # registration.
@@ -147,6 +200,7 @@ echo "backend-kind OK"
 
 echo "== 2. raw pane fallback refused on an unverified Herdr target =="
 clear_env
+stub_herdr
 export HERDR_STUB_STATUS=agent_not_found HERDR_STUB_LOG="$tmp/herdr-refuse.log"
 mkcrew refuse herdr w31:p1
 printf 'schema=ak-primary.v2\nbackend=herdr\nsession=default\ntarget=w31:p1\ninject=1\n' >"$tmp/.agent-kit/primary"
@@ -157,6 +211,7 @@ set -e
 [ "$rc" -ne 0 ] || { echo "FAIL: refusal exited 0 (false success)" >&2; exit 1; }
 printf '%s\n' "$out" | grep -q 'not a live agent' || { echo "FAIL: no 'not a live agent' error" >&2; exit 1; }
 printf '%s\n' "$out" | grep -q 'w31:p1' || { echo "FAIL: error did not name the target" >&2; exit 1; }
+assert_stub_used "$HERDR_STUB_LOG" herdr
 [ "$(grep -c 'pane send-text' "$HERDR_STUB_LOG" || true)" = 0 ] || { echo "FAIL: report text was typed into the pane" >&2; exit 1; }
 [ "$(grep -c 'pane send-keys' "$HERDR_STUB_LOG" || true)" = 0 ] || { echo "FAIL: a keystroke reached the pane" >&2; exit 1; }
 grep -q '^undelivered_at=' "$tmp/.agent-kit/crew/refuse/state" || { echo "FAIL: undelivered_at not recorded" >&2; exit 1; }
@@ -176,6 +231,9 @@ grep -q 'explicitly enabled' "$tmp/optin.out" || { echo "FAIL: opt-in fallback d
 echo "raw-fallback-opt-in OK"
 
 echo "== 4. unresolvable target on the hc backend records undelivered_at =="
+if ! command -v hc >/dev/null 2>&1; then
+    echo "hc not installed; skipping the hc dead-target block"
+else
 clear_env
 export AK_BACKEND=hc
 mkcrew hcmiss hc t99
@@ -186,14 +244,20 @@ set +e
 out=$(run env HC_SESSION="$HC_SESSION" "$AK" crew-report hcmiss "hc dead target" 2>&1)
 rc=$?
 set -e
-command -v hc >/dev/null 2>&1 && HC_SESSION="$HC_SESSION" hc server stop --json >/dev/null 2>&1 || true
+if command -v hc >/dev/null 2>&1; then
+    HC_SESSION="$HC_SESSION" hc server stop --json >/dev/null 2>&1 || true
+    # hc keeps an (empty) per-session state directory after the server stops.
+    rm -rf "$HOME/.local/state/herdr-core/$HC_SESSION"
+fi
 [ "$rc" -ne 0 ] || { echo "FAIL: missing hc target exited 0" >&2; exit 1; }
 printf '%s\n' "$out" | grep -q 'not a live agent' || { echo "FAIL: no hc liveness error" >&2; exit 1; }
 grep -q '^undelivered_at=' "$tmp/.agent-kit/crew/hcmiss/state" || { echo "FAIL: undelivered_at not recorded for hc" >&2; exit 1; }
 echo "hc-dead-target OK"
+fi
 
 echo "== 5. ak-primary.v1 back-compat: a v1 file is a herdr primary =="
 clear_env
+stub_herdr
 export HERDR_STUB_STATUS=idle HERDR_STUB_LOG="$tmp/herdr-v1.log"
 mkcrew v1 herdr w0:p9
 printf 'schema=ak-primary.v1\nsession=default\ntarget=w0:p9\nagent=pi\ninject=1\n' >"$tmp/.agent-kit/primary"
@@ -205,10 +269,12 @@ echo "v1-back-compat OK"
 
 echo "== 6. Rex injector command shape =="
 clear_env
+stub_rex
 export REX_BLOCK=block:abcdef REX_SESSION=session:1 REX_SERVER=unix:///tmp/rex-stub.sock
-export REX_STUB_LOG="$tmp/rex.log" REX_STUB_STDIN="$tmp/rex.stdin" REX_STUB_STATE=done
+export REX_STUB_STATE=done
 mkcrew rexcrew hc t1
-run env REX_BIN_DIR= "$AK" primary-set >"$tmp/rex-set.out" 2>&1 || { echo "FAIL: primary-set from a Rex block failed" >&2; cat "$tmp/rex-set.out" >&2; exit 1; }
+run "$AK" primary-set >"$tmp/rex-set.out" 2>&1 || { echo "FAIL: primary-set from a Rex block failed" >&2; cat "$tmp/rex-set.out" >&2; exit 1; }
+assert_stub_used "$REX_STUB_LOG" rex
 pfile="$tmp/.agent-kit/primary"
 grep -qx 'schema=ak-primary.v2' "$pfile" || { echo "FAIL: registration is not v2" >&2; exit 1; }
 grep -qx 'backend=rex' "$pfile" || { echo "FAIL: registration backend is not rex" >&2; exit 1; }
@@ -232,6 +298,7 @@ echo "rex-injector OK"
 
 echo "== 7. a Rex target proven not to be an agent is refused =="
 clear_env
+stub_rex
 export REX_BLOCK=block:abcdef REX_SERVER=unix:///tmp/rex-stub.sock REX_STUB_STATE=none
 export REX_STUB_LOG="$tmp/rex-none.log" REX_STUB_STDIN="$tmp/rex-none.stdin"
 mkcrew rexnone rex block:abcdef
@@ -248,6 +315,7 @@ echo "rex-non-agent-refusal OK"
 
 echo "== 7b. a Rex target that reports NO program status is refused =="
 clear_env
+stub_rex
 export REX_BLOCK=block:abcdef REX_SERVER=unix:///tmp/rex-stub.sock REX_STUB_STATE=empty
 export REX_STUB_LOG="$tmp/rex-norec.log" REX_STUB_STDIN="$tmp/rex-norec.stdin"
 mkcrew rexnorec rex block:abcdef
@@ -264,6 +332,7 @@ echo "rex-no-status-refusal OK"
 
 echo "== 8. a Rex target that no longer resolves fails without typing =="
 clear_env
+stub_rex
 export REX_BLOCK=block:gone REX_SERVER=unix:///tmp/rex-stub.sock REX_STUB_MISSING=1
 export REX_STUB_LOG="$tmp/rex-gone.log" REX_STUB_STDIN="$tmp/rex-gone.stdin"
 mkcrew rexgone rex block:gone
@@ -280,6 +349,7 @@ echo "rex-stale-target OK"
 
 echo "== 9. crew-spawn refuses to spawn into a runtime the caller cannot see =="
 clear_env
+stub_herdr
 set +e
 out=$(run env REX_BLOCK=block:abcdef AK_BACKEND=herdr "$AK" crew-spawn guard-probe "should not spawn" 2>&1)
 rc=$?
@@ -310,6 +380,7 @@ else
             hc rm "$t" >/dev/null 2>&1 || true
         done
         hc server stop --json >/dev/null 2>&1 || true
+        rm -rf "$HOME/.local/state/herdr-core/$HC_SESSION"
     }
     trap 'live_cleanup; cleanup' EXIT HUP INT TERM
     run "$AK" crew-spawn live-probe "live hc spawn probe" >"$tmp/live.out" 2>&1 || {
