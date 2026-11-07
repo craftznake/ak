@@ -1,3398 +1,500 @@
-#!/usr/bin/env sh
+#!/bin/sh
+# ak - a minimal, push-based crew tool. Files under .ak/ are the record; a push
+# is the doorbell. Nothing here polls for work: a mate does a turn, stops, and
+# is woken by the next push. Model and proofs: docs/ak.md.
 set -eu
 
 usage() {
     cat <<'USAGE'
-agent-kit helper
+ak - push-based crew tool
+  ak primary [<target>]         bind (or print) the primary's wake target
+  ak spawn <name> <brief-file>  new worktree + agent, then deliver the brief
+  ak send <name> <text...>      durable inbox message, then push it
+  ak done [<text...>]           write report.md, then push it to the primary
+  ak ls                         crew dashboard
+  ak read <name>                report + unread inbox + live status
 
-Usage:
-  ak doctor
-  ak init
-  ak plan <title>
-  ak lavish <html-file>
-  ak herdr-tab <slug> [cwd] [command...]
-  ak role
-  ak whoami
-  ak phase [show|set <phase>]
-  ak primary-set [--notify-only|--allow-inject] [target]
-  ak primary-show
-  ak crew-spawn <slug> <brief text...>
-  ak crew-status
-  ak crew-audit
-  ak crew-report <slug> <message text...>
-  ak crew-resume <slug>
-  ak crew-cost <slug> <usd|unknown> [note...]
-  ak crew-checkpoint <slug> <item text...>
-  ak crew-cost-summary
-  ak crew-cost-prompt [message...]
-  ak crew-peek <slug> [lines]
-  ak crew-send <slug> <message text...>
-  ak crew-sweep [<slug>]
-  ak ack [<slug>] [<seq|path>]
-  ak chat [<slug>] [lines]
-  ak crew-finish [--abandon] <slug> [report text...]
-  ak crew-fail <slug> [reason text...]
-  ak docs [list|show <name>]
+Ack a message by moving it out of the inbox - that move is the acknowledgement:
+  mv .ak/crew/<name>/inbox/003.md .ak/crew/<name>/inbox/handled/
 
-Worker commands (run from inside a crew worktree):
-  ak reply [<message text...>|-] message the primary mid-task and wake it
-  ak done [<message text...>|-]  report completion and wake the primary
-    With no message args or a single -, read the full message from stdin.
-    Prefer: ak done <<'EOF' (then message text and EOF); same for ak reply.
-    Avoid inline double-quoted backticks or $() (shell command substitution).
-  ak ack [<seq>]              acknowledge inbox messages (move to handled/)
-
-Roles:
-  A session is a "worker" when this checkout has a worker role marker
-  (written by crew-spawn); otherwise it is the "primary" by default.
-  Run "ak role" first to find out which you are.
-
-Phases (backend-dev loop, tracked in .agent-kit/phase):
-  research -> planning -> awaiting-approval -> implementing -> testing -> done
-
-Environment:
-  AK_BACKEND             crew runtime: herdr (legacy default) or hc. Unset
-                         auto-detects from HC_TERMINAL_ID / HERDR_PANE_ID.
-                         "rex" is a primary-injector backend, not a crew one.
-  AK_HERDR_SESSION       Herdr session name (default: default)
-  AK_HERDR_WORKSPACE     Herdr workspace label override; unset uses the
-                         current Herdr workspace (HERDR_WORKSPACE_ID) when ak
-                         runs inside a Herdr-managed pane, else "agent-kit"
-  AK_CREW_COMMAND        command run in new crew tab (default: pi)
-  AK_CREW_STARTUP_TIMEOUT max ms overall deadline for a crew startup prompt to
-                         be CONFIRMED accepted (default: 120000); spawn exits
-                         non-zero if delivery cannot be confirmed
-  AK_CREW_READY_TIMEOUT  max ms to wait for the crew pane's agent to report an
-                         input-ready state before the startup prompt is sent
-                         (default: 15000)
-  AK_WAKE_ACCEPT_TIMEOUT max ms to wait for a woken agent to enter the working
-                         state before a wake is reported unconfirmed
-                         (default: 8000)
-  AK_WAKE_RAW_FALLBACK  set to 1 to allow a wake to type into a target that is
-                         not a live agent (refused by default: raw pane input
-                         cannot be confirmed and types into whatever program
-                         holds the target)
-  AK_INBOX_GRACE_SECS   seconds between re-ring attempts for an unacked
-                         ack-required inbox record (default: 90)
-  AK_INBOX_RING_MAX     max doorbell ring attempts before escalation
-                         (default: 3)
-  AK_LOCK_STALE_SECS    max age in seconds before a lock directory without
-                         a pid record is reclaimed as stale (default: 300)
-  AK_DEBUG_WAKE         when set to a file path, append each framed primary
-                         wake line there (test/diagnostic hook)
-  AK_NO_NOTIFY           disable backend notifications when set to 1
-  AK_NO_WAKE             disable primary wakeup injection when set to 1
-  AK_COST_CURRENCY       currency label for crew-cost (default: USD)
+Environment: AK_PRIMARY AK_CREW AK_ROOT AK_AGENT AK_TRANSPORT AK_SPAWN_SECS AK_CONFIRM_SECS AK_ACK_GRACE_SECS - see docs/ak.md.
 USAGE
 }
 
-slugify() {
-    printf '%s' "$*" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9][^a-z0-9]*/-/g; s/^-//; s/-$//' | cut -c1-60
+die() { printf 'ak: %s\n' "$*" >&2; exit 1; }
+ak_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# Epoch seconds: `-f` means format to BSD stat and filesystem to GNU stat.
+ak_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || printf '0\n'; }
+
+# ak_field <file> <key> - value of a key=value line, or nothing.
+ak_field() {
+    [ -f "$1" ] || return 0
+    awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"
 }
 
-# One-line crew purpose, derived from the brief's "# Objective" section first
-# line (or the first non-empty line), truncated to a sane width. Written into
-# meta as `title` for the live status panel; neutral fallback when absent.
-crew_title() {
-    text=$1
-    t=$(printf '%s\n' "$text" | awk '
-        /^#[[:space:]]*Objective[[:space:]]*$/ { seen=1; next }
-        seen && NF { sub(/^[[:space:]]*/, ""); print; exit }
-    ')
-    if [ -z "$t" ]; then
-        t=$(printf '%s\n' "$text" | sed -e 's/^#.*//' -e '/^[[:space:]]*$/d' | head -n 1 | sed 's/^[[:space:]]*//')
-    fi
-    [ -n "$t" ] || t='crew task'
-    printf '%s\n' "$t" | cut -c1-72
+# ak_meta_set <file> <key> <value> - replace (or append) one key=value line.
+ak_meta_set() {
+    awk -F= -v k="$2" -v v="$3" '$1 == k { print k "=" v; seen = 1; next } { print }
+        END { if (!seen) print k "=" v }' "$1" >"$1.tmp.$$" && mv "$1.tmp.$$" "$1"
 }
 
-need() {
-    command -v "$1" >/dev/null 2>&1 || {
-        printf 'missing: %s\n' "$1" >&2
-        return 1
-    }
-}
-
-self_path() {
-    case $0 in
-    /*) printf '%s\n' "$0" ;;
-    */*)
-        dir=$(dirname "$0")
-        base=$(basename "$0")
-        (cd "$dir" 2>/dev/null && printf '%s/%s\n' "$PWD" "$base") || printf '%s\n' "$0"
-        ;;
-    *) command -v "$0" 2>/dev/null || printf '%s\n' "$0" ;;
-    esac
-}
-
-# Follow a chain of symlinks to their final target, POSIX-portable (no
-# dependency on GNU readlink -f / coreutils realpath being installed).
-resolve_symlink_chain() {
-    path=$1
-    n=0
-    while [ -L "$path" ] && [ "$n" -lt 40 ]; do
-        link=$(readlink "$path")
-        case "$link" in
-        /*) path=$link ;;
-        *) path=$(cd "$(dirname "$path")" && cd "$(dirname "$link")" && pwd)/$(basename "$link") ;;
-        esac
-        n=$((n + 1))
+# ak_log <crew-dir> <event> [detail] - append-only event trail.
+ak_log() { dir=$1; shift; printf '%s %s\n' "$(ak_now)" "$*" >>"$dir/log"; }
+# Flatten stdin onto one line: a push is one submit, never two.
+ak_one_line() { awk 'NF { printf "%s%s", (n++ ? " / " : ""), $0 } END { print "" }'; }
+# The root that owns .ak/, found by walking up so a crew worktree
+# (.ak/worktrees/<name>) resolves to the repo's state, not its own checkout,
+# with the VCS root as the fallback for the first command, which creates .ak/.
+ak_root() {
+    if [ -n "${AK_ROOT:-}" ]; then printf '%s\n' "$AK_ROOT"; return 0; fi
+    d=$PWD
+    while [ "$d" != "/" ]; do
+        if [ -f "$d/.ak/primary" ] || [ -d "$d/.ak/crew" ]; then printf '%s\n' "$d"; return 0; fi
+        d=$(dirname "$d")
     done
-    printf '%s\n' "$path"
+    root=$(jj root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || true)
+    [ -n "$root" ] || die "no .ak/ here and not inside a jj or git repository"
+    printf '%s\n' "$root"
 }
 
-# Root of the ak toolkit checkout itself (containing bin/ak and docs/),
-# resolved from this script's own symlink chain. This is independent of the
-# caller's cwd/repo, so "ak docs ..." works the same from any repository -
-# unlike repo_root(), which walks the *caller's* jj/git root for .agent-kit
-# state.
-ak_home_dir() {
-    p=$(resolve_symlink_chain "$(self_path)")
-    dirname "$(dirname "$p")"
-}
-
-docs_dir() {
-    printf '%s/docs' "$(ak_home_dir)"
-}
-
-docs_list() {
-    dir=$(docs_dir)
-    [ -d "$dir" ] || {
-        printf 'no docs directory: %s\n' "$dir" >&2
-        exit 1
-    }
-    for f in "$dir"/*.md; do
-        [ -f "$f" ] || continue
-        basename "$f" .md
+# The crew this shell is: AK_CREW, else the .ak-crew marker from `ak spawn`.
+ak_crew_name() {
+    if [ -n "${AK_CREW:-}" ]; then printf '%s\n' "$AK_CREW"; return 0; fi
+    d=$PWD
+    while [ "$d" != "/" ]; do
+        if [ -f "$d/.ak-crew" ]; then head -n 1 "$d/.ak-crew"; return 0; fi
+        d=$(dirname "$d")
     done
-}
-
-docs_show() {
-    [ "$#" -ge 1 ] || {
-        printf 'usage: ak docs show <name>\n' >&2
-        exit 2
-    }
-    name=$1
-    name=${name%.md}
-    dir=$(docs_dir)
-    path="$dir/$name.md"
-    [ -f "$path" ] || {
-        printf 'unknown doc: %s\n' "$name" >&2
-        printf 'available docs:\n' >&2
-        docs_list >&2
-        exit 1
-    }
-    cat "$path"
-}
-
-ak_docs() {
-    sub=${1:-list}
-    case "$sub" in
-    list)
-        docs_list
-        ;;
-    show)
-        shift
-        docs_show "$@"
-        ;;
-    *)
-        # shorthand: ak docs <name> == ak docs show <name>
-        docs_show "$sub"
-        ;;
-    esac
-}
-
-doctor() {
-    ok=0
-    for tool in git npx; do need "$tool" || ok=1; done
-    if command -v jj >/dev/null 2>&1; then printf 'ok: jj\n'; else printf 'info: jj not installed\n'; fi
-    # Report every runtime ak can drive, and only fail when the one this
-    # invocation would actually use is missing: herdr is the legacy crew
-    # runtime, hc the current one, and rex is only needed to wake a Rex
-    # primary. Reporting "missing: herdr" as fatal on an hc machine was a
-    # false red; reporting nothing about a missing hc would be a false green.
-    if command -v herdr >/dev/null 2>&1; then
-        printf 'ok: herdr (%s)\n' "$(herdr status --json 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-160 || printf 'status unavailable')"
-    else
-        printf 'info: herdr not installed (legacy crew runtime)\n'
-    fi
-    if command -v hc >/dev/null 2>&1; then
-        printf 'ok: hc (%s)\n' "$(hc --version 2>/dev/null || printf 'version unavailable')"
-        printf 'ok: hc server (%s)\n' "$(hc server status --json 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-160 || printf 'status unavailable')"
-    else
-        printf 'info: hc not installed (crew runtime)\n'
-    fi
-    if rex_bin >/dev/null 2>&1; then
-        printf 'ok: rex (%s)\n' "$(rex_call '' version 2>/dev/null | head -n 2 | tr '\n' ' ' || printf 'version unavailable')"
-    else
-        printf 'info: rex not on PATH (only needed to wake a Rex primary)\n'
-    fi
-    case "$(backend_kind)" in
-    herdr) command -v herdr >/dev/null 2>&1 || { printf 'missing: herdr (selected crew backend; set AK_BACKEND=hc to use hc)\n' >&2; ok=1; } ;;
-    hc) command -v hc >/dev/null 2>&1 || { printf 'missing: hc (selected crew backend)\n' >&2; ok=1; } ;;
-    esac
-    if command -v jq >/dev/null 2>&1; then printf 'ok: jq\n'; else
-        printf 'missing: jq (required for backend JSON parsing)\n' >&2
-        ok=1
-    fi
-    return "$ok"
-}
-
-append_once() {
-    file=$1
-    line=$2
-    mkdir -p "$(dirname "$file")"
-    [ -f "$file" ] || : >"$file"
-    grep -qxF "$line" "$file" 2>/dev/null || printf '%s\n' "$line" >>"$file"
-}
-
-ensure_runtime_ignored() {
-    root=$(repo_root 2>/dev/null || printf '%s' "$PWD")
-    exclude="$root/.git/info/exclude"
-    if [ -d "$root/.git/info" ]; then
-        append_once "$exclude" '# agent-kit local runtime state'
-        append_once "$exclude" '.agent-kit/'
-        append_once "$exclude" '.lavish/'
-    fi
-}
-
-lock_acquire() {
-    lockdir=$1
-    mkdir -p "$(dirname "$lockdir")"
-    i=0
-    while ! mkdir "$lockdir" 2>/dev/null; do
-        pidfile="$lockdir.pid"
-        if [ -f "$pidfile" ]; then
-            holder=$(cat "$pidfile" 2>/dev/null || true)
-            if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-                # Holder is gone (killed, never released). Claim the stale
-                # lock by renaming its pid record first: only one reclaimer
-                # can win the rename, so two racing reclaimers can never both
-                # tear the lock down and both end up holding it.
-                if mv "$pidfile" "$pidfile.claim.$$" 2>/dev/null; then
-                    rm -rf "$lockdir" 2>/dev/null || true
-                    rm -f "$pidfile.claim.$$" 2>/dev/null || true
-                    continue
-                fi
-                # Lost the reclaim race; fall through, sleep and retry.
-            fi
-        else
-            # Legacy lock without a pid record: reclaim by age as a last resort.
-            now=$(date +%s)
-            mtime=$(stat -f %m "$lockdir" 2>/dev/null || stat -c %Y "$lockdir" 2>/dev/null || printf '%s' "$now")
-            if [ "$((now - mtime))" -gt "${AK_LOCK_STALE_SECS:-300}" ]; then
-                rm -rf "$lockdir" 2>/dev/null || true
-                continue
-            fi
-        fi
-        i=$((i + 1))
-        if [ "$i" -ge 120 ]; then
-            printf 'timed out waiting for lock: %s\n' "$lockdir" >&2
-            exit 1
-        fi
-        sleep 0.5
-    done
-    printf '%s\n' "$$" >"$lockdir.pid"
-    AK_LOCK_DIR=$lockdir
-    trap 'lock_release' EXIT HUP INT TERM
-}
-
-lock_release() {
-    if [ -n "${AK_LOCK_DIR:-}" ]; then
-        rm -f "$AK_LOCK_DIR.pid" 2>/dev/null || true
-        rmdir "$AK_LOCK_DIR" 2>/dev/null || true
-        AK_LOCK_DIR=
-        trap - EXIT HUP INT TERM
-    fi
-}
-
-init_dirs() {
-    mkdir -p .agent-kit/plans .agent-kit/reports .agent-kit/logs .agent-kit/crew .agent-kit/worktrees .lavish
-    ensure_runtime_ignored
-    printf 'initialized .agent-kit/ and .lavish/\n'
-}
-
-new_plan() {
-    [ "$#" -gt 0 ] || {
-        printf 'plan title required\n' >&2
-        exit 2
-    }
-    title=$*
-    slug=$(slugify "$title")
-    [ -n "$slug" ] || slug=plan
-    path=".agent-kit/plans/$(date +%Y%m%d-%H%M%S)-$slug.md"
-    mkdir -p .agent-kit/plans
-    cat >"$path" <<EOF
-# $title
-
-## Objective
-
-## Constraints
-
-## Plan
-
-- [ ] Orient
-- [ ] Implement smallest correct change
-- [ ] Verify
-- [ ] Handoff
-
-## Verification
-
-## Notes
-EOF
-    printf '%s\n' "$path"
-}
-
-open_lavish() {
-    [ "$#" -eq 1 ] || {
-        printf 'html file required\n' >&2
-        exit 2
-    }
-    npx -y lavish-axi "$1"
-}
-
-herdr_server_ensure() {
-    session=$1
-    running=$(herdr status --json --session "$session" 2>/dev/null | jq -r '.server.running // false' 2>/dev/null || printf false)
-    [ "$running" = true ] && return 0
-    (herdr server --session "$session" >/dev/null 2>&1 &) || return 1
-    i=0
-    while [ "$i" -lt 20 ]; do
-        running=$(herdr status --json --session "$session" 2>/dev/null | jq -r '.server.running // false' 2>/dev/null || printf false)
-        [ "$running" = true ] && return 0
-        i=$((i + 1))
-        sleep 0.5
-    done
-    printf 'herdr server did not start for session: %s\n' "$session" >&2
     return 1
 }
 
-herdr_workspace_id() {
-    session=$1
-    label=$2
-    herdr_server_ensure "$session"
-    if out=$(herdr workspace list --session "$session" 2>/dev/null); then
-        # Match the label with or without herdr's "[N] " index prefix: some
-        # herdr generations/flows persist decorated labels (e.g. "[2] agent-kit"
-        # for a workspace created as "agent-kit"), and an exact-only match
-        # would miss them and leak a new workspace on every lookup.
-        id=$(printf '%s' "$out" | jq -r --arg label "$label" '(.result.workspaces // .workspaces // [])[] | select(.label == $label or ((.label // "") | sub("^\\[[0-9]+\\] "; "") == $label)) | (.workspace_id // .id) ' 2>/dev/null | head -n 1)
-        [ -n "$id" ] && {
-            printf '%s' "$id"
-            return 0
-        }
-    fi
-    out=$(herdr workspace create --label "$label" --cwd "$PWD" --no-focus --session "$session")
-    printf '%s' "$out" | jq -r '.result.workspace.workspace_id // .workspace.workspace_id // .workspace.id // .result.workspace.id'
-}
-
-# Resolve which Herdr workspace crew/scratch tabs should land in.
-#
-# Preference order:
-#   1. explicit AK_HERDR_WORKSPACE override (label-based lookup/create, as
-#      before) - lets a user pin a dedicated workspace if they want one.
-#   2. the workspace this ak invocation is already running inside
-#      (HERDR_WORKSPACE_ID, set by Herdr for panes it manages) - keeps one
-#      Herdr space per project instead of spawning a separate "agent-kit"
-#      workspace.
-#   3. fall back to the legacy "agent-kit" label when ak is invoked outside
-#      a Herdr-managed pane (e.g. from a script or another terminal).
-#
-# Sets herdr_resolved_workspace_id and herdr_resolved_workspace_label.
-herdr_resolve_workspace() {
-    session=$1
-    if [ -n "${AK_HERDR_WORKSPACE:-}" ]; then
-        herdr_resolved_workspace_label=$AK_HERDR_WORKSPACE
-        herdr_resolved_workspace_id=$(herdr_workspace_id "$session" "$AK_HERDR_WORKSPACE")
-        return 0
-    fi
-    if [ -n "${HERDR_WORKSPACE_ID:-}" ]; then
-        herdr_resolved_workspace_id=$HERDR_WORKSPACE_ID
-        herdr_resolved_workspace_label=$(herdr workspace get "$HERDR_WORKSPACE_ID" --session "$session" 2>/dev/null | jq -r '.result.workspace.label // .workspace.label // empty' 2>/dev/null || true)
-        [ -n "$herdr_resolved_workspace_label" ] || herdr_resolved_workspace_label=$HERDR_WORKSPACE_ID
-        return 0
-    fi
-    herdr_resolved_workspace_label=agent-kit
-    herdr_resolved_workspace_id=$(herdr_workspace_id "$session" agent-kit)
-}
-
-herdr_agent_kind_list=' pi claude codex gemini cursor devin agy cline omp mastracode opencode copilot kimi kiro droid amp grok hermes kilo qodercli maki '
-
-herdr_agent_kind_of() {
-    word=$1
-    case "$herdr_agent_kind_list" in
-    *" $word "*) printf '%s\n' "$word" ;;
-    *) return 1 ;;
-    esac
-}
-
-herdr_valid_agent_name() {
-    case "$1" in
-    '') return 1 ;;
-    esac
-    printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_-]{0,31}$'
-}
-
-# Whether this herdr can attach a named agent to an EXISTING pane (the
-# `--kind/--pane` form herdr_agent_start_retry uses). Herdr 0.7 replaced that
-# with `herdr agent start <name> ... -- <argv>`, which creates and owns its own
-# pane, so crew-spawn's tab layout falls back to `herdr pane run`. Probe the
-# flag instead of whitelisting versions, so the unsupported attempt is skipped
-# (and not warned about) on every spawn.
-herdr_agent_pane_attach_supported() {
-    herdr agent start --help 2>&1 | grep -q -- '--pane'
-}
-
-# Whether this herdr exposes the 0.9 `agent prompt` surface: submitting a
-# full agent turn (text + Enter) in one call. Older herdr only had
-# `agent send` (literal text; the caller supplied the Enter key separately).
-# Probe the flag instead of pinning a version, so the unsupported attempt is
-# skipped on every wake - the same pattern herdr_agent_pane_attach_supported
-# uses for spawn.
-herdr_agent_prompt_supported() {
-    herdr agent --help 2>&1 | grep -qE '^  prompt '
-}
-
-# Whether `agent wait` matches states with the 0.9 `--until` flag (renamed
-# from the older `--status`). Probed per call so both herdr generations work.
-herdr_agent_wait_until_supported() {
-    herdr agent wait --help 2>&1 | grep -q -- '--until'
-}
-
-# Start a known agent kind in an existing pane, retrying briefly while the
-# pane's shell is not yet an available interactive prompt. Echoes nothing;
-# sets herdr_agent_start_error on failure.
-herdr_agent_start_retry() {
-    name=$1
-    kind=$2
-    pane=$3
-    session=$4
-    shift 4
-    i=0
-    while [ "$i" -lt 10 ]; do
-        if [ "$#" -gt 0 ]; then
-            if start_out=$(herdr agent start "$name" --kind "$kind" --pane "$pane" --session "$session" -- "$@" 2>&1); then
-                herdr_agent_start_error=
-                return 0
-            fi
-        else
-            if start_out=$(herdr agent start "$name" --kind "$kind" --pane "$pane" --session "$session" 2>&1); then
-                herdr_agent_start_error=
-                return 0
-            fi
-        fi
-        case "$start_out" in
-        *agent_pane_busy*) : ;;
-        *)
-            herdr_agent_start_error=$start_out
-            return 1
-            ;;
-        esac
-        i=$((i + 1))
-        sleep 0.5
-    done
-    herdr_agent_start_error=$start_out
-    return 1
-}
-
-herdr_tab_create() {
-    tab_slug=$1
-    cwd=$2
-    shift 2
-    [ -d "$cwd" ] || {
-        printf 'cwd does not exist: %s\n' "$cwd" >&2
-        exit 1
-    }
-    session=${AK_HERDR_SESSION:-default}
-    herdr_resolve_workspace "$session"
-    workspace=$herdr_resolved_workspace_label
-    wsid=$herdr_resolved_workspace_id
-    label="ak-$tab_slug"
-    out=$(herdr tab create --workspace "$wsid" --label "$label" --cwd "$cwd" --no-focus --session "$session")
-    pane=$(printf '%s' "$out" | jq -r '.result.root_pane.pane_id // .root_pane.pane_id // empty')
-    tab=$(printf '%s' "$out" | jq -r '.result.tab.tab_id // .tab.tab_id // empty')
-    printf 'created Herdr tab %s in workspace %s (session %s)\n' "$label" "$workspace" "$session"
-    [ -n "$tab" ] && printf 'tab: %s\n' "$tab"
-    [ -n "$pane" ] && printf 'pane: %s\n' "$pane"
-    HERDR_CREATED_AGENT_NAME=
-    HERDR_CREATED_AGENT_KIND=
-    if [ "$#" -gt 0 ]; then
-        cmd=$*
-        [ -n "$pane" ] || {
-            printf 'could not parse pane id; not running command\n' >&2
-            exit 1
-        }
-        kind=
-        if [ -n "${AK_TAB_AGENT_NAME:-}" ] && herdr_valid_agent_name "$AK_TAB_AGENT_NAME"; then
-            first_word=$(printf '%s' "$cmd" | awk '{print $1}')
-            kind=$(herdr_agent_kind_of "$first_word" || true)
-        fi
-        # Record the resolved agent kind for startup-prompt delivery even when
-        # this herdr cannot attach it to the existing pane (0.7.x): the pane
-        # still auto-detects that harness, so the kind is still what we expect.
-        HERDR_CREATED_AGENT_KIND=$kind
-        if [ -n "$kind" ] && ! herdr_agent_pane_attach_supported; then
-            printf 'note: this herdr starts agents in their own pane and cannot attach one to an existing pane; running %s via pane run (Herdr auto-detects it)\n' "$kind" >&2
-            kind=
-        fi
-        if [ -n "$kind" ]; then
-            rest=$(printf '%s' "$cmd" | cut -d' ' -f2-)
-            [ "$rest" != "$cmd" ] || rest=
-            if [ -n "$rest" ]; then
-                # shellcheck disable=SC2086
-                herdr_agent_start_retry "$AK_TAB_AGENT_NAME" "$kind" "$pane" "$session" $rest || true
-            else
-                herdr_agent_start_retry "$AK_TAB_AGENT_NAME" "$kind" "$pane" "$session" || true
-            fi
-            if [ -z "${herdr_agent_start_error:-}" ]; then
-                printf 'started agent: %s (%s)\n' "$AK_TAB_AGENT_NAME" "$kind"
-                HERDR_CREATED_AGENT_NAME=$AK_TAB_AGENT_NAME
-            else
-                printf 'warning: herdr agent start failed for kind %s; falling back to pane run: %s\n' "$kind" "$herdr_agent_start_error" >&2
-                herdr pane run "$pane" "$cmd" --session "$session"
-                printf 'ran: %s\n' "$cmd"
-            fi
-        else
-            herdr pane run "$pane" "$cmd" --session "$session"
-            printf 'ran: %s\n' "$cmd"
-        fi
-    fi
-    HERDR_CREATED_SESSION=$session
-    HERDR_CREATED_WORKSPACE=$workspace
-    HERDR_CREATED_TAB=$tab
-    HERDR_CREATED_PANE=$pane
-}
-
-herdr_tab() {
-    [ "$#" -ge 1 ] || {
-        printf 'slug required\n' >&2
-        exit 2
-    }
-    need herdr >/dev/null
-    need jq >/dev/null
-    slug=$(slugify "$1")
+ak_valid_name() { case $1 in '' | *[!a-z0-9-]*) return 1 ;; esac; }
+# --- transport --------------------------------------------------------------
+# The only place ak knows a terminal tool exists: one dependency, chosen by
+# AK_TRANSPORT; everything above this line is files and text. `state` proves the
+# target is a live agent BEFORE anything is typed - ak once typed a crew report
+# into an nvim buffer editing terraform and called it a success - and only the
+# program's own status record counts as proof.
+#   state <t>  0 = live agent, stdout = its state line
+#   send <t> <text>  0 = the text and its submit were taken
+#   spawn <name> <cwd> <argv...>  prints the new target address
+ak_transport() {
+    verb=$1
+    drv=${AK_TRANSPORT:-hc}
     shift
-    [ -n "$slug" ] || {
-        printf 'invalid slug\n' >&2
-        exit 2
-    }
-    cwd=${1:-$PWD}
-    if [ "$#" -gt 0 ]; then shift; fi
-    herdr_tab_create "$slug" "$cwd" "$@"
-}
-
-repo_root() {
-    if command -v jj >/dev/null 2>&1 && root=$(jj root 2>/dev/null); then
-        printf '%s\n' "$root"
-        return 0
-    fi
-    git rev-parse --show-toplevel 2>/dev/null || {
-        printf 'not inside a git or jj repository
-' >&2
-        exit 1
-    }
-}
-
-repo_vcs() {
-    root=$(repo_root)
-    if [ -e "$root/.jj" ] && command -v jj >/dev/null 2>&1; then
-        printf 'jj\n'
-    else
-        printf 'git\n'
-    fi
-}
-
-agentkit_dir() {
-    printf '%s/.agent-kit' "$(repo_root)"
-}
-
-primary_path() {
-    printf '%s/primary' "$(agentkit_dir)"
-}
-
-primary_show() {
-    path=$(primary_path)
-    if [ -f "$path" ]; then
-        cat "$path"
-    else
-        printf 'no primary registered\n'
-        return 1
-    fi
-}
-
-is_registered_crew_target() {
-    target=$1
-    base=$(crew_base)
-    [ -d "$base" ] || return 1
-    find "$base" -mindepth 2 -maxdepth 2 -name meta -type f 2>/dev/null | while IFS= read -r meta; do
-        slug=$(basename "$(dirname "$meta")")
-        # Generic term_* fields first, then the herdr_* names a meta written
-        # before those existed still carries.
-        block=$(awk -F= '$1=="term_block" || $1=="herdr_pane" {print substr($0, index($0,"=")+1); exit}' "$meta")
-        window=$(awk -F= '$1=="term_window" || $1=="herdr_tab" {print substr($0, index($0,"=")+1); exit}' "$meta")
-        name=$(awk -F= '$1=="term_name" {print substr($0, index($0,"=")+1); exit}' "$meta")
-        if [ "$target" = "$slug" ] || [ "$target" = "crew-$slug" ] ||
-            { [ -n "$block" ] && [ "$target" = "$block" ]; } ||
-            { [ -n "$window" ] && [ "$target" = "$window" ]; } ||
-            { [ -n "$name" ] && [ "$target" = "$name" ]; }; then
-            printf '%s\n' "$slug"
-            exit 0
-        fi
-    done | grep -m 1 . >/dev/null 2>&1
-}
-
-primary_set() {
-    session=${AK_HERDR_SESSION:-default}
-    inject=1
-    if [ "${1:-}" = "--notify-only" ]; then
-        inject=0
-        shift
-    elif [ "${1:-}" = "--allow-inject" ]; then
-        inject=1
-        shift
-    fi
-    target=${1:-}
-    endpoint=
-    agent=
-    cwd=
-    info=
-    explicit_target=0
-    [ -n "$target" ] && explicit_target=1
-    # Zero-argument self-registration: the terminal ak is running inside says
-    # where the primary lives, so no multiplexer round trip can disagree with
-    # reality. An explicit target keeps the long-standing Herdr form unless
-    # the caller is inside Rex or an hc terminal, where the id names that
-    # runtime instead.
-    if [ -n "$target" ]; then
-        if [ -n "${REX_BLOCK:-}" ]; then
-            backend=rex
-            endpoint=${REX_SERVER:-}
-        elif [ -n "${HC_TERMINAL_ID:-}" ]; then
-            backend=hc
-        else
-            backend=herdr
-        fi
-    elif [ -n "${HC_TERMINAL_ID:-}" ]; then
-        backend=hc
-        target=$HC_TERMINAL_ID
-        session=
-    elif [ -n "${REX_BLOCK:-}" ]; then
-        backend=rex
-        target=$REX_BLOCK
-        endpoint=${REX_SERVER:-}
-        session=${REX_SESSION:-$session}
-    else
-        backend=herdr
-        info=$(herdr pane current --current --session "$session" 2>/dev/null) || {
-            printf 'could not inspect current Herdr pane; pass an explicit target, or run from a Rex block or an hc terminal\n' >&2
-            exit 1
-        }
-    fi
-    case "$backend" in
-    rex)
-        [ -n "$target" ] || {
-            printf 'no REX_BLOCK in this environment; pass an explicit target or run from the primary Rex block\n' >&2
-            exit 1
-        }
-        rex_cmd=$(rex_bin) || {
-            printf 'missing: rex (set REX_BIN_DIR or put rex on PATH); pass an explicit target for a Herdr pane instead\n' >&2
-            exit 1
-        }
-        block_json=$(rex_call "$endpoint" block inspect "$target" --json 2>&1) || {
-            printf 'primary Rex block not found: %s\n' "$target" >&2
-            exit 1
-        }
-        cwd=$(printf '%s' "$block_json" | jq -r '.cwd // .block.cwd // empty' 2>/dev/null || true)
+    case "$drv:$verb" in
+    hc:state)
+        out=$(hc get "$1" --json 2>/dev/null) || return 1
+        st=$(printf '%s' "$out" | jq -r 'if .state != "live" or (.status.app // "") == ""
+            then "!" else [(.status.app), (.status.state // "unknown"),
+            ("turn=" + (.turn // 0 | tostring))] | join(" ") end' 2>/dev/null) || st=
+        case $st in '' | '!'*) return 1 ;; esac
+        printf '%s\n' "$st"
         ;;
-    hc)
-        [ -n "$target" ] || {
-            printf 'no HC_TERMINAL_ID in this environment; pass an explicit target or run from the primary hc terminal\n' >&2
-            exit 1
-        }
-        command -v hc >/dev/null 2>&1 || {
-            printf 'missing: hc\n' >&2
-            exit 1
-        }
-        hc_out=$(hc get "$target" --json 2>&1) || {
-            printf 'primary hc terminal not found: %s (%s)\n' "$target" "$hc_out" >&2
-            exit 1
-        }
-        hc_state=$(printf '%s' "$hc_out" | jq -r '.state // empty' 2>/dev/null || true)
-        [ "$hc_state" = live ] || {
-            printf 'primary hc terminal is %s, not live: %s\n' "${hc_state:-unknown}" "$target" >&2
-            exit 1
-        }
-        cwd=$(printf '%s' "$hc_out" | jq -r '.cwd // empty' 2>/dev/null || true)
+    hc:send) hc send "$1" "$2" >/dev/null 2>&1 ;; # pastes and submits in one call
+    hc:spawn)
+        name=$1 cwd=$2
+        shift 2
+        out=$(hc run --bg --name "ak-$name" --cwd "$cwd" --json --no-parent \
+            --no-notify --keep -- "$@" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+        addr=$(printf '%s' "$out" | jq -r '.address // empty' 2>/dev/null) || addr=
+        [ -n "$addr" ] || { printf 'no terminal address in: %s\n' "$out" >&2; return 1; }
+        hc label "$addr" "crew=$name" >/dev/null 2>&1 || true
+        printf '%s\n' "$addr"
         ;;
-    herdr)
-        if [ "$explicit_target" = 1 ]; then
-            info=$(herdr pane get "$target" --session "$session" 2>/dev/null || herdr agent get "$target" --session "$session" 2>/dev/null || true)
-            [ -n "$info" ] || {
-                printf 'primary target not found in Herdr session %s: %s\n' "$session" "$target" >&2
-                exit 1
-            }
-        fi
-        target=$(printf '%s' "$info" | jq -r '.result.pane.pane_id // .pane.pane_id // .pane_id // .result.agent.pane_id // .agent.pane_id // empty' 2>/dev/null)
-        agent=$(printf '%s' "$info" | jq -r '.result.pane.agent // .pane.agent // .result.agent.agent // .agent.agent // empty' 2>/dev/null)
-        cwd=$(printf '%s' "$info" | jq -r '.result.pane.cwd // .pane.cwd // .result.agent.cwd // .agent.cwd // empty' 2>/dev/null)
-        ;;
-    *)
-        printf 'unsupported primary backend: %s (expected rex, hc, or herdr)\n' "$backend" >&2
-        exit 1
-        ;;
-    esac
-    [ -n "$target" ] || {
-        printf 'could not determine primary target\n' >&2
-        exit 1
-    }
-    if is_registered_crew_target "$target"; then
-        printf 'refusing to register crew target as primary: %s\n' "$target" >&2
-        printf 'run primary-set from the actual primary terminal, not from inside a crew\n' >&2
-        exit 1
-    fi
-    ensure_runtime_ignored
-    mkdir -p "$(agentkit_dir)"
-    # pi_session records the registering pi session's identity (PI_SESSION_ID
-    # in the shell environment pi gives its shell-tool commands). The
-    # crew-status panel compares it against its own pi session id so only the
-    # registering pi process renders the token's session-tagged crews. Empty
-    # when primary-set runs outside a pi shell (e.g. a plain terminal): such
-    # a token is owned by nobody and the panel renders no tagged crews until
-    # primary-set is re-run from inside the primary pi session.
-    primary_file=$(primary_path)
-    primary_tmp="$primary_file.tmp-$$"
-    trap 'rm -f "$primary_tmp"' EXIT HUP INT TERM
-    cat >"$primary_tmp" <<EOF
-schema=ak-primary.v2
-backend=$backend
-session=$session
-target=$target
-endpoint=$endpoint
-agent=$agent
-cwd=$cwd
-inject=$inject
-session_id=$(rand_hex)
-pi_session=${PI_SESSION_ID:-}
-registered_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-EOF
-    mv "$primary_tmp" "$primary_file"
-    trap - EXIT HUP INT TERM
-    printf 'primary target registered: %s (backend: %s)\n' "$target" "$backend"
-    if [ "$inject" = 1 ]; then
-        printf 'primary wakeup: enabled (crew reports will message this agent)\n'
-    else
-        printf 'primary wakeup: disabled (notifications/inbox only)\n'
-    fi
-}
-
-primary_target() {
-    path=$(primary_path)
-    [ -f "$path" ] || return 1
-    awk -F= '$1=="target" {print substr($0, index($0,"=")+1); exit}' "$path"
-}
-
-primary_session() {
-    path=$(primary_path)
-    [ -f "$path" ] || return 1
-    awk -F= '$1=="session" {print substr($0, index($0,"=")+1); exit}' "$path"
-}
-
-primary_inject() {
-    path=$(primary_path)
-    [ -f "$path" ] || return 1
-    awk -F= '$1=="inject" {print substr($0, index($0,"=")+1); exit}' "$path"
-}
-
-# Where the primary lives (rex | hc | herdr). A registration written before
-# backends existed (ak-primary.v1) names a Herdr pane, so v1 files keep
-# working exactly as before.
-primary_backend() {
-    path=$(primary_path)
-    [ -f "$path" ] || return 1
-    b=$(awk -F= '$1=="backend" {print substr($0, index($0,"=")+1); exit}' "$path")
-    printf '%s\n' "${b:-herdr}"
-}
-
-primary_endpoint() {
-    path=$(primary_path)
-    [ -f "$path" ] || return 1
-    awk -F= '$1=="endpoint" {print substr($0, index($0,"=")+1); exit}' "$path"
-}
-
-# Resolve the Rex CLI. REX_BIN_DIR is exported by Rex into the terminals it
-# creates and is the binary that matches that server, so prefer it over
-# whatever `rex` PATH happens to hold.
-rex_bin() {
-    if [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
-        printf '%s\n' "$REX_BIN_DIR/rex"
-        return 0
-    fi
-    command -v rex 2>/dev/null || return 1
-}
-
-# Run the Rex CLI, pointing it at a recorded endpoint when there is one.
-# `-S` is the server selector: verified against rex 0.0.1793645657 that the
-# REX_SERVER environment variable is not honoured by the client (a bogus value
-# still reaches the default server), while `-S <address>` selects it. Autostart
-# is disabled for an explicit endpoint so a stale address fails loudly instead
-# of starting a second, empty server at it.
-rex_call() {
-    rex_ep=$1
-    shift
-    rex_cmd=$(rex_bin) || return 1
-    if [ -n "$rex_ep" ]; then
-        "$rex_cmd" -S "$rex_ep" --autostart=false "$@"
-    else
-        "$rex_cmd" "$@"
-    fi
-}
-
-# Wake a Rex block: the primary injector. rex send writes literal text and does
-# NOT submit, so an explicit send-key enter is required. Rex exposes no
-# agent-status API for a program in a block, so this is text delivery: ak can
-# prove Rex accepted the text and the Enter, not that the agent read them. It
-# says so instead of claiming a confirmed acceptance, and it never falls back
-# to typing into a block proven not to be an agent.
-rex_wake() {
-    (
-        rex_target=$1
-        rex_message=$2
-        rex_endpoint=${3:-}
-        [ -n "$rex_target" ] || {
-            printf 'error: no Rex target to wake\n' >&2
-            return 1
-        }
-        rex_bin >/dev/null 2>&1 || {
-            printf 'error: rex not found (set REX_BIN_DIR or put rex on PATH); cannot wake Rex target %s\n' "$rex_target" >&2
-            return 1
-        }
-        inspect_rc=0
-        inspect_out=$(rex_call "$rex_endpoint" block inspect "$rex_target" --json 2>&1) || inspect_rc=$?
-        if [ "$inspect_rc" != 0 ]; then
-            case "$inspect_rc" in
-            3) printf 'error: primary Rex target %s no longer exists; the registration is stale and the wake was not delivered\n' "$rex_target" >&2 ;;
-            4) printf 'error: cannot reach the Rex server recorded for the primary (%s); the registration is stale and the wake was not delivered\n' "${rex_endpoint:-default}" >&2 ;;
-            *) printf 'error: cannot resolve primary Rex target %s (exit %s): %s\n' "$rex_target" "$inspect_rc" "$inspect_out" >&2 ;;
-            esac
-            return 1
-        fi
-        rex_status=$(rex_call "$rex_endpoint" block call -b "$rex_target" program_status 2>/dev/null | jq -r '(.records // [])[0].state // empty' 2>/dev/null || true)
-        case "$rex_status" in
-        '' | none)
-            # No program-status record (verified against rex 0.0.1793645657: a
-            # plain shell returns {"records":[]}) means the block's program is
-            # not an agent - a shell, an editor, anything that emits no OSC
-            # 7501. That is the nvim-in-a-staging-checkout case, so it takes the
-            # same explicit opt-in as the herdr raw-pane path.
-            if [ "${AK_WAKE_RAW_FALLBACK:-0}" != 1 ]; then
-                printf 'error: primary Rex target %s is not a live agent (program_status: %s); refusing to type into it\n' "$rex_target" "${rex_status:-no report}" >&2
-                printf 'error: raw pane wake is opt-in and disabled (set AK_WAKE_RAW_FALLBACK=1 to allow it); recording the wake as undelivered\n' >&2
-                return 1
+    rex:*)
+        # -S selects the server: REX_SERVER in the environment is not a selector,
+        # and --autostart=false makes a stale endpoint fail loudly instead of
+        # starting an empty server at it.
+        r() {
+            if [ -n "${AK_REX_SERVER:-}" ]; then
+                command rex -S "$AK_REX_SERVER" --autostart=false "$@"
+            else
+                command rex "$@"
             fi
-            printf 'warning: raw pane wake fallback explicitly enabled (AK_WAKE_RAW_FALLBACK=1); typing into %s (program_status: %s)\n' "$rex_target" "${rex_status:-no report}" >&2
+        }
+        case "$verb" in
+        state)
+            out=$(r block call -b "$1" program_status 2>/dev/null) || return 1
+            st=$(printf '%s' "$out" | jq -r '(.records // [])[0] as $s
+                | if $s == null or ($s.app // "") == "" then "!"
+                  else [($s.app), ($s.state // "unknown")] | join(" ") end' 2>/dev/null) || st=
+            case $st in '' | '!'*) return 1 ;; esac
+            printf '%s\n' "$st"
             ;;
-        esac
-        if ! printf '%s' "$rex_message" | rex_call "$rex_endpoint" send -b "$rex_target" >/dev/null 2>&1; then
-            printf 'error: wake send failed for Rex target %s\n' "$rex_target" >&2
-            return 1
-        fi
-        if ! rex_call "$rex_endpoint" send-key -b "$rex_target" enter >/dev/null 2>&1; then
-            printf 'error: wake text reached Rex block %s but the submit key was not confirmed\n' "$rex_target" >&2
-            return 2
-        fi
-        printf 'note: woke Rex primary %s by text injection (text-delivery only: a Rex-native primary has no agent status to confirm against)\n' "$rex_target" >&2
-        return 0
-    )
-}
-
-# Wake the PRIMARY, dispatching on the primary's own backend from
-# `.agent-kit/primary` - never on the crew runtime. That separation is what
-# lets hc crews report to a Rex primary (and an old herdr crew report to the
-# same primary) without a fourth abstraction.
-# $1 backend, $2 session, $3 target, $4 message, $5 endpoint.
-primary_wake() {
-    wake_backend=$1
-    wake_session=$2
-    wake_target=$3
-    wake_message=$4
-    wake_endpoint=${5:-}
-    case "$wake_backend" in
-    rex) rex_wake "$wake_target" "$wake_message" "$wake_endpoint" ;;
-    hc) (AK_BACKEND=hc; backend_wake "$wake_session" "$wake_target" "$wake_message") ;;
-    herdr | '') (AK_BACKEND=herdr; backend_wake "$wake_session" "$wake_target" "$wake_message") ;;
-    *)
-        printf 'error: unknown primary backend in registration: %s (expected rex, hc, or herdr)\n' "$wake_backend" >&2
-        return 1
-        ;;
-    esac
-}
-
-primary_notify() {
-    message=$*
-    pbackend=$(primary_backend 2>/dev/null || printf herdr)
-    session=$(primary_session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")
-    endpoint=$(primary_endpoint 2>/dev/null || true)
-    backend_notify "$session" "agent-kit crew update" "$message"
-    [ "${AK_NO_WAKE:-0}" = 1 ] && return 0
-    [ "$(primary_inject 2>/dev/null || printf 1)" = 1 ] || return 0
-    target=$(primary_target 2>/dev/null || true)
-    if [ -z "$target" ]; then
-        # A registration file with no target is a broken registration, not
-        # "no primary": say so instead of skipping the wake silently.
-        [ -f "$(primary_path)" ] || return 0
-        printf 'error: primary registration %s has no target; the wake was not delivered\n' "$(primary_path)" >&2
-        return 1
-    fi
-    # Fire-and-forget wake through the primary's own backend. Errors are NOT
-    # suppressed: a wake that could not be delivered must be visible.
-    wake_rc=0
-    primary_wake "$pbackend" "$session" "$target" "$message" "$endpoint" || wake_rc=$?
-    if [ "$wake_rc" != 0 ]; then
-        printf 'error: primary wake failed for target %s (exit %s); the message was not delivered\n' "$target" "$wake_rc" >&2
-        return "$wake_rc"
-    fi
-}
-
-crew_base() {
-    printf '%s/.agent-kit/crew' "$(repo_root)"
-}
-
-crew_dir() {
-    printf '%s/%s' "$(crew_base)" "$1"
-}
-
-crew_meta_path() {
-    printf '%s/meta' "$(crew_dir "$1")"
-}
-
-crew_report_path() {
-    printf '%s/report.md' "$(crew_dir "$1")"
-}
-
-crew_cost_path() {
-    printf '%s/cost.tsv' "$(crew_dir "$1")"
-}
-
-crew_progress_path() {
-  printf '%s/progress.tsv' "$(crew_dir "$1")"
-}
-
-# The repo root that owns .agent-kit/crew state. From a worker worktree this
-# is the primary repo recorded in the role marker; elsewhere it is the current
-# checkout's root. This makes crew-ledger commands worktree-safe the same way
-# ak done / ak reply / ak chat are.
-crew_root() {
-    if is_worker; then
-        marker=$(role_marker_path 2>/dev/null) || true
-        if [ -n "${marker:-}" ] && [ -f "$marker" ]; then
-            proot=$(role_field "$marker" primary_repo)
-            if [ -n "$proot" ] && [ -d "$proot" ]; then
-                printf '%s\n' "$proot"
-                return 0
+        send)
+            # rex send writes text without submitting; the key press is the turn.
+            printf '%s' "$2" | r send -b "$1" >/dev/null 2>&1 || return 1
+            r send-key -b "$1" enter >/dev/null 2>&1
+            ;;
+        spawn)
+            name=$1 cwd=$2
+            shift 2
+            session=${AK_REX_SESSION:-}
+            if [ -z "$session" ]; then
+                session=$(r new "ak-$name" --json 2>/dev/null | jq -r '.session_id // empty') || session=
+                [ -n "$session" ] || { printf 'could not create a session\n' >&2; return 1; }
             fi
-        fi
-    fi
-    repo_root
-}
-
-# --- delivery protocol ------------------------------------------------------
-# Durable steering inbox + doorbell + ack + bounded re-ring ladder + correlation
-# + authoritative lifecycle state machine. The on-disk files are the source of
-# truth; the terminal keystroke is a best-effort doorbell, never the record.
-# Formats follow docs/research-notes-go-port.md so bash `ak` and a future Go
-# binary read/write the same state. Full contract: docs/delivery-protocol.md.
-
-# Random 16-hex token (idempotency/correlation ids). Privacy-safe: not a path
-# or name, never wall-clock derived.
-rand_hex() {
-    if command -v openssl >/dev/null 2>&1 && h=$(openssl rand -hex 8 2>/dev/null) && [ -n "$h" ]; then
-        printf '%s\n' "$h"
-        return 0
-    fi
-    if [ -r /dev/urandom ]; then
-        od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | cut -c1-16
-        return 0
-    fi
-    printf '%s%s' "$$" "$(date +%s)" | cksum | awk '{printf "%08x%08x", $1, $2}'
-}
-
-# --- authoritative lifecycle state ------------------------------------------
-crew_state_path() { printf '%s/.agent-kit/crew/%s/state' "$1" "$2"; }
-
-crew_state_get() {
-    f=$(crew_state_path "$1" "$2")
-    [ -f "$f" ] || { printf 'spawning\n'; return 0; }
-    v=$(awk -F= '$1=="state"{print $2; exit}' "$f")
-    printf '%s\n' "${v:-spawning}"
-}
-
-crew_state_valid_transition() {
-    from=$1 to=$2
-    case "$from" in
-    spawning) case "$to" in running | failed) return 0 ;; esac ;;
-    running) case "$to" in reported | failed) return 0 ;; esac ;;
-    reported) case "$to" in reported | done) return 0 ;; esac ;;
-    done) case "$to" in done) return 0 ;; esac ;;
-    failed) case "$to" in spawning | done) return 0 ;; esac ;;
+            out=$(r window new -s "$session" "crew-$name" -c "$cwd" --json -- "$@" 2>&1) ||
+                { printf '%s\n' "$out" >&2; return 1; }
+            addr=$(printf '%s' "$out" | jq -r '(.block_ids // [])[0] // empty' 2>/dev/null) || addr=
+            [ -n "$addr" ] || { printf 'no block id in: %s\n' "$out" >&2; return 1; }
+            printf '%s\n' "$addr"
+            ;;
+        *) printf 'unknown transport verb: %s\n' "$verb" >&2; return 1 ;;
+        esac
+        ;;
+    none:state) printf 'no-transport\n' ;;
+    none:send) return 1 ;;
+    none:spawn) printf 'AK_TRANSPORT=none cannot start an agent\n' >&2; return 1 ;;
+    *) printf 'unknown AK_TRANSPORT or verb: %s %s\n' "$drv" "$verb" >&2; return 1 ;;
     esac
-    return 1
 }
 
-# Rewrite the state file for a transition, preserving all non-managed keys and
-# the one-time timestamps (started_at/reported_at/finished_at are set once).
-crew_state_write() {
-    root=$1 slug=$2 state=$3
-    f=$(crew_state_path "$root" "$slug")
-    mkdir -p "$(dirname "$f")"
-    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    ts_key=
-    case "$state" in
-    running) ts_key=started_at ;;
-    reported) ts_key=reported_at ;;
-    done) ts_key=finished_at ;;
-    failed) ts_key=failed_at ;;
-    esac
-    tmp="$f.tmp-$$"
-    {
-        printf 'schema=ak-crew-state.v1\n'
-        printf 'state=%s\n' "$state"
-        if [ -f "$f" ]; then
-            awk -F= -v k="$ts_key" '
-                $1!="schema" && $1!="state" && $1!="started_at" && $1!="reported_at" && $1!="finished_at" && $1!="failed_at" {print}
-                ($1=="started_at" || $1=="reported_at" || $1=="finished_at" || $1=="failed_at") && ($1 != k) {print}
-            ' "$f"
-        fi
-        if [ -n "$ts_key" ]; then printf '%s=%s\n' "$ts_key" "$now"; fi
-    } >"$tmp"
-    mv "$tmp" "$f"
+# ak_push <target> <text> - verify, type, confirm. The only doorbell in ak:
+# 0 delivered+confirmed, 10 not a live agent (nothing typed), 11 type failed,
+# 12 typed but unconfirmed, 13 no transport (write only).
+ak_push() {
+    target=$1 text=$2
+    if [ "${AK_TRANSPORT:-}" = none ]; then return 13; fi
+    before=$(ak_transport state "$target") || return 10
+    ak_transport send "$target" "$text" || return 11
+    # Confirm after the push: the agent changing its own state is the evidence.
+    # Bounded, and it runs once per push - it does not watch for work.
+    i=0
+    while [ "$i" -lt "${AK_CONFIRM_SECS:-5}" ]; do
+        now=$(ak_transport state "$target" 2>/dev/null) || now=
+        if [ -n "$now" ] && [ "$now" != "$before" ]; then return 0; fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 12
 }
-
-# Compare-and-swap state transition under the per-crew lock. Illegal
-# transitions fail loudly instead of silently overwriting.
-crew_state_transition() {
-    root=$1 slug=$2 to=$3
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    cur=$(crew_state_get "$root" "$slug")
-    if ! crew_state_valid_transition "$cur" "$to"; then
-        printf 'illegal crew state transition: %s -> %s (crew %s)\n' "$cur" "$to" "$slug" >&2
-        lock_release
-        return 1
-    fi
-    crew_state_write "$root" "$slug" "$to"
-    lock_release
-}
-
-# Record a durable "a wake could not be confirmed" marker in the crew state
-# file as a single authoritative value (last-wins, never duplicated).
-mark_wake_undelivered() {
-    root=$1
-    slug=$2
-    f=$(crew_state_path "$root" "$slug")
-    mkdir -p "$(dirname "$f")"
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    tmp="$f.tmp-$$"
-    if [ -f "$f" ]; then
-        awk -F= '$1!="undelivered_at" {print}' "$f" >"$tmp"
-        printf 'undelivered_at=%s\n' "$now" >>"$tmp"
-    else
-        printf 'schema=ak-crew-state.v1\nstate=spawning\nundelivered_at=%s\n' "$now" >"$tmp"
-    fi
-    mv "$tmp" "$f"
-    lock_release
-}
-
-# --- durable steering inbox -------------------------------------------------
-inbox_dir() { printf '%s/.agent-kit/crew/%s/inbox' "$1" "$2"; }
-inbox_handled_dir() { printf '%s/handled' "$(inbox_dir "$1" "$2")"; }
-inbox_ring_state_path() { printf '%s/.ring-state' "$(inbox_dir "$1" "$2")"; }
-inbox_escalated_dir() { printf '%s/.escalated' "$(inbox_dir "$1" "$2")"; }
-pending_dir() { printf '%s/.agent-kit/crew/%s/pending' "$1" "$2"; }
-pending_escalated_dir() { printf '%s/.agent-kit/crew/%s/escalated' "$1" "$2"; }
-
-# Next monotonic sequence, scanning BOTH inbox/ and inbox/handled/ so a number
-# is never reused. Caller must hold the per-crew lock.
-inbox_next_seq() {
-    inbox=$(inbox_dir "$1" "$2")
+# --- records ----------------------------------------------------------------
+# Next message id: the highest ever written, handled ones included, so ids stay
+# monotonic and are never reused after an ack.
+ak_inbox_next() {
     max=0
-    for f in "$inbox"/*.msg "$inbox"/handled/*.msg; do
+    for f in "$1"/*.md "$1"/handled/*.md; do
         [ -f "$f" ] || continue
-        base=$(basename "$f" .msg)
-        case "$base" in
-        [0-9]*) n=$((10#$base)); [ "$n" -gt "$max" ] && max=$n ;;
-        esac
+        n=${f##*/}
+        n=${n%.md}
+        case $n in '' | *[!0-9]*) continue ;; esac
+        if [ "$n" -gt "$max" ]; then max=$n; fi
     done
-    printf '%d\n' $((max + 1))
+    printf '%03d\n' "$((max + 1))"
 }
 
-# Write a durable inbox record atomically (temp + rename). Returns the sequence
-# on stdout. Body is written verbatim after the `--` delimiter line.
-inbox_write() {
-    root=$1 slug=$2 id=$3 at=$4 delivery=$5
-    shift 5
-    body=$*
-    inbox=$(inbox_dir "$root" "$slug")
-    mkdir -p "$inbox/handled"
-    seq=$(inbox_next_seq "$root" "$slug")
-    seqp=$(printf '%03d' "$seq")
-    file="$inbox/$seqp.msg"
-    tmp="$file.tmp-$$"
-    {
-        printf 'schema=ak-inbox.v1\n'
-        printf 'id=%s\n' "$id"
-        printf 'at=%s\n' "$at"
-        printf 'from=primary\n'
-        printf 'delivery=%s\n' "$delivery"
-        printf -- '--\n'
-        printf '%s\n' "$body"
-    } >"$tmp" || { rm -f "$tmp" 2>/dev/null || true; return 1; }
-    mv "$tmp" "$file" || { rm -f "$tmp" 2>/dev/null || true; return 1; }
-    printf '%s\n' "$seqp"
+ak_msg_state() {
+    awk -v s="$2" '!seen && /^state=/ { print "state=" s; seen = 1; next } { print }' \
+        "$1" >"$1.tmp.$$" && mv "$1.tmp.$$" "$1"
 }
 
-# Read the message body verbatim: skip to the `--` line, then print the rest.
-inbox_body() {
-    awk 'f{print} /^--$/{f=1}' "$1"
+ak_primary_target() {
+    if [ -n "${AK_PRIMARY:-}" ]; then printf '%s\n' "${AK_PRIMARY}"; return 0; fi
+    file="$(ak_root)/.ak/primary"
+    if [ -f "$file" ]; then head -n 1 "$file"; else return 1; fi
 }
+# --- commands ---------------------------------------------------------------
 
-# Find an existing record by its idempotency id (across inbox + handled).
-inbox_find_by_id() {
-    root=$1 slug=$2 id=$3
-    inbox=$(inbox_dir "$root" "$slug")
-    for f in "$inbox"/*.msg "$inbox"/handled/*.msg; do
-        [ -f "$f" ] || continue
-        if grep -qxF "id=$id" "$f"; then printf '%s\n' "$f"; return 0; fi
-    done
-    return 1
-}
-
-# The constant, payload-free, inert doorbell line (leading `: ` is a POSIX
-# no-op, harmless if typed into a bare shell). Re-ringing it is free.
-inbox_doorbell_line() {
-    inbox=$1
-    printf ': agent-kit instruction waiting: list '"'"'%s'"'"'/*.msg, read and act on each in numeric order, then ack each handled file by moving it to '"'"'%s'"'"'/handled/ (the move IS the ack).\n' "$inbox" "$inbox"
-}
-
-# Probe liveness then ring the doorbell. Returns 0 if rung/attempted, 1 if the
-# target exists but the send failed, 3 if the target is positively dead/missing
-# (caller escalates directly without typing).
-inbox_ring() {
-    root=$1 slug=$2 line=$3
-    # Test seam: simulate a successful doorbell keystroke without a live agent.
-    if [ "${AK_INBOX_RING_OK:-0}" = 1 ]; then
-        [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
+cmd_primary() {
+    root=$(ak_root)
+    if [ $# -eq 0 ]; then
+        target=$(ak_primary_target) || die "no primary bound; run: ak primary <target>"
+        [ -n "$target" ] || die "no primary bound; run: ak primary <target>"
+        printf '%s\n' "$target"
         return 0
     fi
-    pane=$(crew_term_field "$slug" block 2>/dev/null || true)
-    session=$(crew_term_field "$slug" session 2>/dev/null || true)
-    [ -n "$pane" ] || return 1
-    cb=$(crew_backend "$slug")
-    status=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
-    case "$status" in
-    idle | working | done)
-        [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
-        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1
-        return 0
-        ;;
-    blocked)
-        # A blocked agent is waiting for a person. hc refuses a send to it
-        # without --force and ak never forces, so escalate instead of ringing
-        # into a permission dialog. (herdr has no such refusal; its blocked
-        # ring keeps the old behaviour until that path is retired.)
-        [ "$cb" = hc ] && return 3
-        [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
-        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1
-        return 0
-        ;;
-    agent_not_found | exited)
-        return 3
-        ;;
-    *)
-        [ -n "${AK_DEBUG_WAKE:-}" ] && { mkdir -p "$(dirname "$AK_DEBUG_WAKE")"; printf '%s\n' "$line" >>"$AK_DEBUG_WAKE"; }
-        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$line" >/dev/null 2>&1 || return 1
-        return 0
-        ;;
-    esac
+    target=$1
+    [ -n "$target" ] || die "empty primary target"
+    for meta in "$root"/.ak/crew/*/meta; do
+        [ -f "$meta" ] || continue
+        if [ "$(ak_field "$meta" target)" = "$target" ]; then
+            die "refusing to bind a crew target as the primary: $target"
+        fi
+    done
+    mkdir -p "$root/.ak"
+    printf '%s\n' "$target" >"$root/.ak/primary.$$" && mv "$root/.ak/primary.$$" "$root/.ak/primary"
+    printf 'primary bound: %s\n' "$target"
 }
 
-# --- ring-state (re-ring ladder bookkeeping; must be called under the lock) -
-inbox_ring_state_get() {
-    f=$(inbox_ring_state_path "$1" "$2")
-    [ -f "$f" ] || return 1
-    awk -F'\t' -v s="$3" '$1==s{print $2, $3; exit}' "$f"
-}
+cmd_spawn() {
+    [ $# -eq 2 ] || die "usage: ak spawn <name> <brief-file>"
+    name=$1 brief=$2
+    ak_valid_name "$name" || die "bad crew name: $name (a-z 0-9 - only)"
+    [ -f "$brief" ] || die "brief not found: $brief"
+    grep -qi 'acceptance' "$brief" || die "brief must state its acceptance criteria: $brief"
+    root=$(ak_root)
+    cdir="$root/.ak/crew/$name"
+    if [ -e "$cdir" ]; then die "crew already exists: $name"; fi
+    wt="$root/.ak/worktrees/$name"
+    if [ -e "$wt" ]; then die "worktree path already exists: $wt"; fi
+    mkdir -p "$cdir/inbox/handled" "$root/.ak/worktrees"
 
-inbox_ring_state_set() {
-    f=$(inbox_ring_state_path "$1" "$2")
-    mkdir -p "$(dirname "$f")"
-    tmp="$f.tmp-$$"
-    if [ -f "$f" ]; then awk -F'\t' -v s="$3" '$1!=s' "$f" >"$tmp"; else : >"$tmp"; fi
-    printf '%s\t%s\t%s\n' "$3" "$4" "$5" >>"$tmp"
-    mv "$tmp" "$f"
-}
+    # One isolated workspace per crew, so mates never share a mutable checkout.
+    if [ -d "$root/.jj" ] && command -v jj >/dev/null 2>&1; then
+        jj -R "$root" workspace add --name "$name" -m "ak crew: $name" "$wt" >/dev/null ||
+            die "could not create jj workspace: $wt"
+    else
+        command -v git >/dev/null 2>&1 || die "missing: git"
+        git -C "$root" worktree add -b "ak/$name" "$wt" HEAD >/dev/null ||
+            die "could not create git worktree: $wt"
+    fi
 
-inbox_ring_state_del() {
-    f=$(inbox_ring_state_path "$1" "$2")
-    [ -f "$f" ] || return 0
-    tmp="$f.tmp-$$"
-    awk -F'\t' -v s="$3" '$1!=s' "$f" >"$tmp"
-    if [ -s "$tmp" ]; then mv "$tmp" "$f"; else rm -f "$tmp" "$f"; fi
-}
+    # `ak done` finds its crew through this marker; both are gitignored paths.
+    printf '%s\n' "$name" >"$wt/.ak-crew"
+    cat "$brief" >"$cdir/brief.md"
+    cat >>"$cdir/brief.md" <<EOF
 
-# Durable escalation marker (ladder). After max ring attempts, stop ringing.
-inbox_escalate() {
-    root=$1 slug=$2 seq=$3
-    d=$(inbox_escalated_dir "$root" "$slug")
-    mkdir -p "$d"
-    printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$d/$seq"
-    inbox_ring_state_del "$root" "$slug" "$seq"
-    backend_notify "$(primary_session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")" \
-        "agent-kit escalation" "crew $slug: unacked message $seq escalated after max ring attempts"
-}
+---
 
-# Ring + record the initial attempt (count=1) for a fresh ack-required record.
-inbox_ring_initial() {
-    root=$1 slug=$2 seq=$3
-    inbox=$(inbox_dir "$root" "$slug")
-    line=$(inbox_doorbell_line "$inbox")
+## Working contract (written by ak spawn)
+
+You are crew \`$name\`. The repo is \`$root\`; your worktree is \`$wt\`.
+
+Do your turn, then stop. Do not poll, do not sleep-wait, do not watch for
+work: the next push wakes you. New messages arrive as \`$cdir/inbox/NNN.md\`;
+handle each one, then move it to \`inbox/handled/\` - that move is the ack.
+
+When you finish, write the report and wake the primary:
+
+    ak done <<'AK_MESSAGE'
+    summary, files changed, checks, blockers
+    AK_MESSAGE
+EOF
+
+    agent=${AK_AGENT:-pi}
+    shell=${SHELL:-/bin/sh}
+    printf 'name=%s\nworktree=%s\ntarget=\nstate=starting\nstarted_at=%s\nagent=%s\n' \
+        "$name" "$wt" "$(ak_now)" "$agent" >"$cdir/meta"
+    ak_log "$cdir" spawn "worktree=$wt agent=$agent"
+
+    # A login+interactive shell is load-bearing, not decoration: the agent
+    # inherits its API keys from the login profile. Without -lic the crew dies
+    # with "No API key found for the selected model".
+    target=$(ak_transport spawn "$name" "$wt" "$shell" -lic "$agent") || {
+        ak_meta_set "$cdir/meta" state spawn-failed
+        ak_log "$cdir" spawn-failed "the agent terminal never started"
+        die "spawn failed for $name; worktree left at $wt"
+    }
+    ak_meta_set "$cdir/meta" target "$target"
+    ak_log "$cdir" spawned "target=$target"
+
+    # Bounded readiness check of the process just started: the spawn handshake.
+    i=0
+    while [ "$i" -lt "${AK_SPAWN_SECS:-60}" ]; do
+        if ak_transport state "$target" >/dev/null 2>&1; then break; fi
+        sleep 1
+        i=$((i + 1))
+    done
+
+    # The first task is delivered as part of the spawn, never as a later send.
+    text="[ak $name] Read $cdir/brief.md and begin. Work only in $wt. Do your turn, then stop; the next push wakes you. Finish with: ak done <<'AK_MESSAGE' (summary, files, checks, blockers) AK_MESSAGE"
     rc=0
-    inbox_ring "$root" "$slug" "$line" || rc=$?
-    if [ "$rc" = 3 ]; then
-        # Positively dead/missing target: escalate directly, without typing.
-        inbox_escalate "$root" "$slug" "$seq"
-        return 1
-    fi
-    # Record the first attempt even when the keystroke failed (uncertain
-    # target): without a ring-state entry the record would never enter the
-    # ladder (inbox_sweep skips epoch=0 entries) and would sit unacked
-    # forever - neither re-rung nor escalated, silently dropped. Tracking it
-    # keeps the guarantee: later sweeps re-attempt up to the max, then
-    # escalate.
-    inbox_ring_state_set "$root" "$slug" "$seq" 1 "$(date +%s)"
-    if [ "$rc" = 0 ]; then
-        return 0
-    fi
-    return 1
-}
-
-# The bounded re-ring ladder: one ring attempt per grace period per unacked
-# ack-required record, up to AK_INBOX_RING_MAX, then escalate and stop.
-inbox_sweep() {
-    root=$1 slug=$2
-    inbox=$(inbox_dir "$root" "$slug")
-    [ -d "$inbox" ] || return 0
-    grace=${AK_INBOX_GRACE_SECS:-90}
-    max=${AK_INBOX_RING_MAX:-3}
-    now=$(date +%s)
-    line=$(inbox_doorbell_line "$inbox")
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    for f in "$inbox"/*.msg; do
-        [ -f "$f" ] || continue
-        seq=$(basename "$f" .msg)
-        case "$seq" in [0-9]*) ;; *) continue ;; esac
-        rec_delivery=$(awk -F= '$1=="delivery"{print $2; exit}' "$f")
-        [ "$rec_delivery" = ack-required ] || continue
-        [ -e "$(inbox_escalated_dir "$root" "$slug")/$seq" ] && continue
-        set -- $(inbox_ring_state_get "$root" "$slug" "$seq")
-        count=${1:-0} epoch=${2:-0}
-        if [ "$count" -ge "$max" ]; then
-            inbox_escalate "$root" "$slug" "$seq"
-            continue
-        fi
-        if [ "$epoch" -gt 0 ] && [ $((now - epoch)) -ge "$grace" ]; then
-            rc=0
-            inbox_ring "$root" "$slug" "$line" || rc=$?
-            if [ "$rc" = 3 ]; then
-                inbox_escalate "$root" "$slug" "$seq"
-                continue
-            fi
-            # Count the attempt even when the keystroke failed (uncertain
-            # target): attempts must stay bounded, so a never-ackable,
-            # never-ringable record still escalates after the max instead of
-            # sitting untracked/unrung forever. Positively dead targets
-            # (agent_not_found) escalated directly above.
-            inbox_ring_state_set "$root" "$slug" "$seq" $((count + 1)) "$now"
-        fi
-    done
-    lock_release
-}
-
-# --- correlation / pending-reply expectation --------------------------------
-pending_create() {
-    root=$1 slug=$2 corr=$3 summary=$4
-    d=$(pending_dir "$root" "$slug")
-    mkdir -p "$d"
-    f="$d/$corr"
-    tmp="$f.tmp-$$"
-    {
-        printf 'schema=ak-pending-reply.v1\n'
-        printf 'corr=%s\n' "$corr"
-        printf 'slug=%s\n' "$slug"
-        printf 'request_summary=%s\n' "$(printf '%s' "$summary" | tr '\t\n' '  ')"
-        printf 'created_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf 'phase=waiting\n'
-    } >"$tmp"
-    mv "$tmp" "$f"
-}
-
-pending_resolve() {
-    root=$1 slug=$2 corr=$3 by=$4
-    f="$(pending_dir "$root" "$slug")/$corr"
-    [ -f "$f" ] || return 0
-    tmp="$f.tmp-$$"
-    awk -F= -v p='phase=resolved' -v r="resolved_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v b="resolved_by=$by" \
-        '$1!="phase" && $1!="resolved_at" && $1!="resolved_by" {print} END{print p; print r; print b}' "$f" >"$tmp"
-    mv "$tmp" "$f"
-    rm -f "$(pending_escalated_dir "$root" "$slug")/$corr" 2>/dev/null || true
-}
-
-# Send exactly one automatic recovery request for a pending expectation.
-pending_recover() {
-    root=$1 slug=$2 corr=$3
-    f="$(pending_dir "$root" "$slug")/$corr"
-    [ -f "$f" ] || return 0
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    # Re-check under the lock so two concurrent sweeps cannot both send a
-    # recovery (the "exactly one recovery" guarantee).
-    phase=$(awk -F= '$1=="phase"{print $2; exit}' "$f")
-    if [ "$phase" != waiting ]; then
-        lock_release
-        return 0
-    fi
-    summary=$(awk -F= '$1=="request_summary"{print $2; exit}' "$f")
-    rec_id=$(rand_hex)
-    rec_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    rec_body="Recovery request: no correlated reply arrived for your earlier steer. Please report back using a quoted heredoc so shell metacharacters stay literal (include corr=$corr on a line in the summary): ak done <<'AK_MESSAGE' ... AK_MESSAGE (original request: $summary)"
-    rec_seq=$(inbox_write "$root" "$slug" "$rec_id" "$rec_at" ack-required "$rec_body")
-    rec_tmp="$f.tmp-$$"
-    awk -F= -v t="recovered_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" '$1!="phase" && $1!="recovered_at" {print} END{print "phase=recovery-sent"; print t}' "$f" >"$rec_tmp"
-    mv "$rec_tmp" "$f"
-    inbox_ring_initial "$root" "$slug" "$rec_seq" || true
-    lock_release
-    printf 'recovery request sent for crew %s (corr %s)\n' "$slug" "$corr"
-}
-
-# Escalate a pending expectation exactly once (durable keyed decision).
-pending_escalate() {
-    root=$1 slug=$2 corr=$3
-    f="$(pending_dir "$root" "$slug")/$corr"
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    # Re-check under the lock so a stale racer cannot escalate twice.
-    phase=$(awk -F= '$1=="phase"{print $2; exit}' "$f")
-    if [ "$phase" != recovery-sent ]; then
-        lock_release
-        return 0
-    fi
-    d=$(pending_escalated_dir "$root" "$slug")
-    mkdir -p "$d"
-    printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$d/$corr"
-    tmp="$f.tmp-$$"
-    awk -F= '$1!="phase" {print} END{print "phase=escalated"}' "$f" >"$tmp"
-    mv "$tmp" "$f"
-    lock_release
-    backend_notify "$(primary_session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")" \
-        "agent-kit escalation" "crew $slug: expected reply $corr escalated"
-}
-
-# Drive the pending-reply bound: waiting -> recovery-sent (one recovery), then
-# recovery-sent -> escalated (one escalation), then stop. Never loops.
-pending_sweep() {
-    root=$1 slug=$2
-    d=$(pending_dir "$root" "$slug")
-    [ -d "$d" ] || return 0
-    pane=$(crew_term_field "$slug" block 2>/dev/null || true)
-    session=$(crew_term_field "$slug" session 2>/dev/null || true)
-    status=
-    [ -n "$pane" ] && status=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
-    case "$status" in working | blocked) return 0 ;; esac
-    grace=${AK_INBOX_GRACE_SECS:-90}
-    now=$(date +%s)
-    for f in "$d"/*; do
-        [ -f "$f" ] || continue
-        corr=$(basename "$f")
-        phase=$(awk -F= '$1=="phase"{print $2; exit}' "$f")
-        case "$phase" in
-        waiting)
-            created=$(awk -F= '$1=="created_at"{print $2; exit}' "$f")
-            e=$(iso_epoch "$created" 2>/dev/null || true)
-            if [ -n "$e" ] && [ $((now - e)) -lt "$grace" ]; then
-                continue
-            fi
-            pending_recover "$root" "$slug" "$corr"
-            ;;
-        recovery-sent)
-            recovered=$(awk -F= '$1=="recovered_at"{print $2; exit}' "$f")
-            e=$(iso_epoch "$recovered" 2>/dev/null || true)
-            if [ -n "$e" ] && [ $((now - e)) -lt "$grace" ]; then
-                continue
-            fi
-            pending_escalate "$root" "$slug" "$corr"
-            ;;
-        esac
-    done
-}
-
-# Frame a primary-bound wake as a single flattened line with an explicit
-# [crew <slug>] prefix, so worker text can never masquerade as a user turn.
-frame_message() {
-    slug=$1
-    shift
-    text=$*
-    text=$(printf '%s' "$text" | tr '\t\n\r' ' ')
-    printf '[crew %s] %s' "$slug" "$text"
-}
-
-crew_branch_name() {
-    printf 'ak/%s' "$1"
-}
-
-jj_current_change_id() {
-    jj -R "$1" log --no-graph -r @ -T 'change_id.short()' --no-pager 2>/dev/null
-}
-
-jj_change_empty() {
-    root=$1
-    rev=$2
-    [ -n "$rev" ] || return 1
-    [ -z "$(jj -R "$root" diff -r "$rev" --summary 2>/dev/null)" ]
-}
-
-jj_change_description() {
-    jj -R "$1" log --no-graph -r "$2" -T 'description' --no-pager 2>/dev/null
-}
-
-jj_abandon_empty_change() {
-    root=$1
-    rev=$2
-    expected_desc=$3
-    [ -n "$rev" ] || return 0
-    if ! jj -R "$root" log --no-graph -r "$rev" -T 'change_id.short()' --no-pager >/dev/null 2>&1; then
-        return 0
-    fi
-    if ! jj_change_empty "$root" "$rev"; then
-        printf 'jj workspace change is not empty; leaving it intact: %s\n' "$rev" >&2
-        return 1
-    fi
-    desc=$(jj_change_description "$root" "$rev")
-    if [ "$desc" != "$expected_desc" ]; then
-        printf 'jj workspace change description did not match; leaving it intact: %s\n' "$rev" >&2
-        return 1
-    fi
-    jj -R "$root" abandon "$rev" >/dev/null 2>&1 || {
-        printf 'could not abandon jj workspace change %s\n' "$rev" >&2
-        return 1
-    }
-}
-
-crew_field() {
-    slug=$1
-    field=$2
-    meta=$(crew_meta_path "$slug")
-    [ -f "$meta" ] || {
-        printf 'unknown crew: %s\n' "$slug" >&2
-        exit 1
-    }
-    awk -F= -v f="$field" '$1==f {sub($1"=", ""); print; exit}' "$meta"
-}
-
-# The runtime that owns a crew's terminal. A meta written before the field
-# existed (or by an older ak) is a Herdr crew, so per-crew operations keep
-# working after the default backend flips.
-crew_backend() {
-    b=$(crew_field "$1" backend 2>/dev/null || true)
-    printf '%s\n' "${b:-herdr}"
-}
-
-# A crew's terminal address, read through the generic term_* fields and
-# falling back to the herdr_* names older metas carry. $2 is
-# session|window|block. Empty when the runtime has no such level (hc has no
-# session or window, and term_session is often empty by design).
-crew_term_field() {
-    v=$(crew_field "$1" "term_$2" 2>/dev/null || true)
-    if [ -z "$v" ]; then
-        case "$2" in
-        session) v=$(crew_field "$1" herdr_session 2>/dev/null || true) ;;
-        window) v=$(crew_field "$1" herdr_tab 2>/dev/null || true) ;;
-        block) v=$(crew_field "$1" herdr_pane 2>/dev/null || true) ;;
-        esac
-    fi
-    printf '%s\n' "$v"
-}
-
-# Run a backend function against a specific crew's backend without disturbing
-# the caller's AK_BACKEND. Output and exit status are the function's own.
-crew_backend_run() {
-    slug=$1
-    shift
-    cb=$(crew_backend "$slug")
-    (AK_BACKEND=$cb; "$@")
-}
-
-crew_worktree_clean() {
-    worktree=$1
-    [ -d "$worktree" ] || return 2
-    if [ -e "$worktree/.jj" ] && command -v jj >/dev/null 2>&1; then
-        jj -R "$worktree" status --no-pager 2>/dev/null | grep -q '^The working copy has no changes\.$'
-    else
-        [ -z "$(git -C "$worktree" status --porcelain 2>/dev/null)" ]
-    fi
-}
-
-# Deliver the startup prompt to a freshly spawned crew terminal and PROVE it
-# landed AND was accepted. A crew that boots without its brief is useless, so an
-# unconfirmed delivery is a hard failure (non-zero return) that the caller must
-# turn into a failed spawn - never a warning.
-#
-# Readiness is the runtime's own agent state: "idle"/"done" means the agent is
-# sitting at its prompt. Acceptance is then proven by the agent LEAVING that
-# state, because visible text alone is not enough - while the TUI is still
-# settling, the submit can be swallowed and leave the prompt sitting in the
-# input box with the agent still idle. Where the backend sends text and the
-# submit as separate steps (herdr) the Enter is re-pressed until the agent
-# starts working; where the send already submits (hc's `hc send`) there is
-# nothing to re-press and a silently idle agent simply fails the deadline.
-#
-# Failure modes are kept distinct: "no agent registered" and "terminal not
-# ready" are reported separately from a send that cannot be confirmed. $4 is
-# the backend agent kind the crew command resolves to ("" for an arbitrary
-# command, which has no agent state to check); $5 is a substring that must
-# become visible once the prompt lands. $6 is a single overall wall-clock
-# deadline (ms) bounding BOTH phases so a broken terminal can never hang spawn
-# forever.
-crew_deliver_startup_prompt() {
-    session=$1
-    pane=$2
-    prompt=$3
-    expect_kind=$4
-    marker=$5
-    overall_budget=${6:-120000}
-    ready_budget=${AK_CREW_READY_TIMEOUT:-15000}
-    submit_retry=2000
-    # The readiness phase may not outlive the overall deadline.
-    [ "$ready_budget" -gt "$overall_budget" ] && ready_budget=$overall_budget
-
-    elapsed=0
-    status=
-    agent_pane=0
-    while :; do
-        status=$(backend_agent_status "$session" "$pane")
-        case "$status" in
-        idle | done)
-            agent_pane=1
-            break
-            ;;
-        esac
-        if [ "$elapsed" -ge "$ready_budget" ]; then
-            if [ -n "$expect_kind" ]; then
-                if [ "$status" = agent_not_found ] || [ "$status" = unknown ] || [ "$status" = exited ]; then
-                    printf 'error: no %s agent registered in crew terminal %s after %sms (last status: %s)\n' \
-                        "$expect_kind" "$pane" "$ready_budget" "$status" >&2
-                else
-                    printf 'error: crew terminal %s never became input-ready after %sms (last status: %s)\n' \
-                        "$pane" "$ready_budget" "$status" >&2
-                fi
-                return 1
-            fi
-            printf 'note: no %s agent detected in crew terminal %s after %sms (status: %s); submitting the startup prompt as raw input\n' \
-                "$(backend_kind)" "$pane" "$ready_budget" "$status" >&2
-            break
-        fi
-        sleep 0.5
-        elapsed=$((elapsed + 500))
-    done
-
-    before=$status
-    if ! backend_pane_send "$session" "$pane" "$prompt"; then
-        printf 'error: could not send the startup prompt to crew terminal %s\n' "$pane" >&2
-        return 1
-    fi
-
-    since_submit=0
-    while :; do
-        status=$(backend_agent_status "$session" "$pane")
-        if [ "$agent_pane" = 1 ]; then
-            # Acceptance is the agent actively processing the prompt
-            # (working/blocked), or having completed a turn it would not have
-            # started otherwise (idle -> done). A vanished agent is the
-            # opposite of acceptance, and must not be mistaken for a change.
-            case "$status" in
-            working | blocked) return 0 ;;
-            done)
-                [ "$before" = idle ] && return 0
-                ;;
-            agent_not_found | unknown | exited | '')
-                printf 'error: crew agent vanished from %s before accepting its startup prompt (last status: %s)\n' "$pane" "$status" >&2
-                return 1
-                ;;
-            esac
-            # Still idle with the prompt sitting in its input box: the submit
-            # was swallowed while the TUI was settling. Nudge it again - only
-            # for a backend whose send and submit are separate steps; hc's send
-            # already submitted, so re-pressing would submit an empty line.
-            if ! backend_send_includes_submit && [ "$since_submit" -ge "$submit_retry" ]; then
-                backend_pane_submit "$session" "$pane" || true
-                since_submit=0
-            fi
-        elif [ -n "$marker" ] && backend_pane_contains "$session" "$pane" "$marker"; then
-            # No agent reports acceptance, so the best available proof is the
-            # prompt text showing up in the pane.
-            return 0
-        fi
-        if [ "$elapsed" -ge "$overall_budget" ]; then
-            printf 'error: startup prompt was sent to crew terminal %s but delivery could not be confirmed within %sms (last status: %s)\n' \
-                "$pane" "$overall_budget" "$status" >&2
-            return 1
-        fi
-        sleep 0.5
-        elapsed=$((elapsed + 500))
-        since_submit=$((since_submit + 500))
-    done
-}
-
-# Refuse to spawn a crew into a runtime the caller is not inside. A caller in
-# a plain shell (or CI) has no terminal identity and keeps the historical
-# behaviour of landing crews in the backend's default workspace. A caller
-# inside a Rex block or an hc terminal must use a backend that can show the
-# crew: the silent-green failure mode - "crew spawned" for a tab the primary
-# cannot see - was a real cost, not a hypothetical.
-backend_spawn_guard() {
-    guard_backend=$(backend_kind)
-    if [ -n "${REX_BLOCK:-}" ] && [ "$guard_backend" != rex ]; then
-        printf 'error: this shell is inside a Rex block (%s) but the crew backend is %s; the crew would run in a tab this primary cannot see.\n' "$REX_BLOCK" "$guard_backend" >&2
-        printf 'error: set AK_BACKEND=hc to run crews under hc, which ak can address from outside a terminal.\n' >&2
-        return 1
-    fi
-    if [ -n "${HC_TERMINAL_ID:-}" ] && [ "$guard_backend" = herdr ]; then
-        printf 'error: this shell is inside an hc terminal (%s) but the crew backend is herdr; the crew would run in a tab this terminal cannot see.\n' "$HC_TERMINAL_ID" >&2
-        printf 'error: unset AK_BACKEND or set AK_BACKEND=hc to run the crew in hc.\n' >&2
-        return 1
-    fi
-}
-
-crew_spawn() {
-    [ "$#" -ge 2 ] || {
-        printf 'usage: ak crew-spawn <slug> <brief text...>\n' >&2
-        exit 2
-    }
-    backend_require
-    need jq >/dev/null
-    backend_spawn_guard || exit 1
-    slug=$(slugify "$1")
-    shift
-    [ -n "$slug" ] || {
-        printf 'invalid slug\n' >&2
-        exit 2
-    }
-    brief=$*
-    title=$(crew_title "$brief")
-    root=$(repo_root)
-    ensure_runtime_ignored
-    vcs=$(repo_vcs)
-    ak_cmd=$(self_path)
-    session_id_val=$(primary_field_at "$root" session_id 2>/dev/null || true)
-    crew_dir="$root/.agent-kit/crew/$slug"
-    worktree="$root/.agent-kit/worktrees/$slug"
-    branch="ak/$slug"
-    [ ! -e "$crew_dir" ] || {
-        printf 'crew already exists: %s\n' "$slug" >&2
-        exit 1
-    }
-    [ ! -e "$worktree" ] || {
-        printf 'worktree already exists: %s\n' "$worktree" >&2
-        exit 1
-    }
-    lock_acquire "$root/.agent-kit/locks/crew-spawn.lock"
-    mkdir -p "$crew_dir" "$root/.agent-kit/worktrees"
-    jj_change=
-    if [ "$vcs" = jj ]; then
-        jj -R "$root" workspace add --name "$slug" -m "agent-kit crew: $slug" "$worktree" >/dev/null
-        jj_change=$(jj_current_change_id "$worktree")
-    else
-        need git >/dev/null
-        if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-            printf 'branch already exists: %s\n' "$branch" >&2
-            exit 1
-        fi
-        git -C "$root" worktree add -b "$branch" "$worktree" HEAD >/dev/null
-    fi
-    lock_release
-    # Stamp a worker role marker inside the worktree so the crew agent can
-    # self-detect its role (ak role -> worker) and wake the primary from its
-    # own cwd (ak reply / ak done). ".agent-kit/" is gitignored, so this marker
-    # never makes the worktree look dirty in git or jj.
-    primary_session_val=$(primary_field_at "$root" session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")
-    primary_target_val=$(primary_field_at "$root" target 2>/dev/null || true)
-    primary_backend_val=$(primary_field_at "$root" backend 2>/dev/null || printf herdr)
-    primary_endpoint_val=$(primary_field_at "$root" endpoint 2>/dev/null || true)
-    mkdir -p "$worktree/.agent-kit"
-    cat >"$worktree/.agent-kit/role" <<EOF
-role=worker
-slug=$slug
-primary_repo=$root
-primary_session=$primary_session_val
-primary_target=$primary_target_val
-primary_backend=$primary_backend_val
-primary_endpoint=$primary_endpoint_val
-created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-EOF
-    cat >"$crew_dir/brief.md" <<EOF
-# Crew task: $slug
-
-## Brief
-
-$brief
-
-## Contract
-
-- You are a WORKER. Run \`$ak_cmd role\` to confirm (it prints "worker" here).
-- Read project instructions before changing files.
-- Work only inside this isolated worktree: $worktree
-- Make the smallest correct change.
-- Run relevant checks.
-- Do not merge, force-push, reset, clean, or discard work.
-- Log spend when asked, at meaningful milestones, and before handback with: $ak_cmd crew-cost $slug <usd|unknown> "model/session, token estimate if known, and what work the spend covered" (run from "$root", or use \`cd "$root"\`).
-- Talk to the primary mid-task with: \`$ak_cmd reply <<'AK_MESSAGE'\` followed by the message and a line containing \`AK_MESSAGE\` (works from this worktree; it wakes the primary). Avoid inline double-quoted backticks or \`$()\`.
-- When finished, run from this worktree: \`$ak_cmd done <<'AK_MESSAGE'\` followed by the summary and a line containing \`AK_MESSAGE\`. This writes the report and wakes the primary. The quoted heredoc preserves backticks, dollar signs, quotes, and newlines.
-- Read the shared chat transcript any time with: \`$ak_cmd chat\`.
-- Steering messages arrive in $crew_dir/inbox/NNN.msg. When a terminal message points you there, list \`*.msg\`, read and act on each message in numeric order, then acknowledge each handled message with \`$ak_cmd ack <seq>\` (the move to handled/ IS the acknowledgement; without it the primary will ring again and eventually treat you as stuck). If a message body contains a \`corr=<hex>\` token, include that token verbatim in your \`$ak_cmd done\` summary so the primary can correlate your report.
-EOF
-    cat >"$crew_dir/report.template.md" <<EOF
-# Crew report: $slug
-
-## Outcome
-
-## Files changed
-
-## Checks
-
-## Cost
-
-## Notes
-EOF
-    crew_state_write "$root" "$slug" spawning
-    cmd=${AK_CREW_COMMAND:-pi}
-    spawn_backend=$(backend_kind)
-    crew_agent_name=$(slugify "crew-$slug" | cut -c1-32)
-    # Write a discoverable meta BEFORE the crew terminal is created, so an
-    # aborted spawn (terminal failure) does not leave an orphan worktree that
-    # crew-status / crew-audit / crew-finish cannot see. The term_* and
-    # backend= fields are filled in below once the terminal exists.
-    cat >"$crew_dir/meta" <<EOF
-slug=$slug
-repo=$root
-worktree=$worktree
-branch=$branch
-vcs=$vcs
-jj_change=$jj_change
-brief=$crew_dir/brief.md
-title=$title
-session_id=$session_id_val
-backend=$spawn_backend
-command=$cmd
-created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-EOF
-    if ! AK_TAB_AGENT_NAME=$crew_agent_name backend_spawn_crew "$slug" "$worktree" "$cmd"; then
-        # The worktree already exists, so a start failure must leave a visible,
-        # retireable crew instead of an orphan directory nothing can see.
-        crew_state_transition "$root" "$slug" failed || true
-        printf 'error: crew %s worktree was created but its %s terminal could not be started.\n' "$slug" "$spawn_backend" >&2
-        printf 'error: retire it with: %s crew-finish --abandon %s\n' "$ak_cmd" "$slug" >&2
-        exit 1
-    fi
-    # herdr_* fields are still written for the herdr backend: the crew-status
-    # extension and in-flight crews read them until the panel moves to the
-    # generic fields. term_* is the contract new code reads, and
-    # crew_term_field falls back to herdr_* for metas written before it.
-    cat >"$crew_dir/meta" <<EOF
-slug=$slug
-repo=$root
-worktree=$worktree
-branch=$branch
-vcs=$vcs
-jj_change=$jj_change
-brief=$crew_dir/brief.md
-title=$title
-session_id=$session_id_val
-backend=$spawn_backend
-term_session=$TERM_CREATED_SESSION
-term_window=$TERM_CREATED_WINDOW
-term_block=$TERM_CREATED_BLOCK
-herdr_session=$TERM_CREATED_SESSION
-herdr_tab=$TERM_CREATED_WINDOW
-herdr_pane=$TERM_CREATED_BLOCK
-command=$cmd
-created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-EOF
-    if [ -n "${TERM_CREATED_BLOCK:-}" ]; then
-        startup_prompt="Read $crew_dir/brief.md and begin. When ready, hand back from this worktree with: $ak_cmd done \"summary, files changed, checks, blockers\""
-        timeout=${AK_CREW_STARTUP_TIMEOUT:-120000}
-        # The crew must receive its brief or the spawn must fail: an
-        # unconfirmed delivery exits non-zero instead of printing "crew
-        # spawned" over a silently deaf crew.
-        if ! crew_deliver_startup_prompt "$TERM_CREATED_SESSION" "$TERM_CREATED_BLOCK" "$startup_prompt" "${TERM_CREATED_AGENT_KIND:-}" "$crew_dir/brief.md" "$timeout"; then
-            crew_state_transition "$root" "$slug" failed || true
-            printf 'error: crew %s was created in terminal %s but its startup prompt was NOT delivered; the crew is running without its brief.\n' "$slug" "$TERM_CREATED_BLOCK" >&2
-            printf 'error: crew state is at %s; deliver the brief manually with:\n  %s crew-send %s "Read %s and begin."\n' "$crew_dir" "$ak_cmd" "$slug" "$crew_dir/brief.md" >&2
-            printf 'error: once handled, retire the crew with: %s crew-finish --abandon %s\n' "$ak_cmd" "$slug" >&2
-            exit 1
-        fi
-        crew_state_transition "$root" "$slug" running || {
-            printf 'error: could not record running state for crew %s\n' "$slug" >&2
-            exit 1
-        }
-    fi
-    printf 'crew spawned: %s\n' "$slug"
-    printf 'worktree: %s\n' "$worktree"
-    printf 'brief: %s\n' "$crew_dir/brief.md"
-}
-
-iso_epoch() {
-    ts=$1
-    if [ "$(uname -s)" = Darwin ]; then
-        date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$ts" '+%s' 2>/dev/null
-    else
-        date -u -d "$ts" '+%s' 2>/dev/null
-    fi
-}
-
-crew_status() {
-    base=$(crew_base)
-    [ -d "$base" ] || {
-        printf 'no crew state\n'
-        return 0
-    }
-    root=$(repo_root)
-    printf 'slug\tstate\tlive\tworktree\tbranch\treport\n'
-    for meta in "$base"/*/meta; do
-        [ -f "$meta" ] || continue
-        slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        pane=$(crew_term_field "$slug" block 2>/dev/null || true)
-        session=$(crew_term_field "$slug" session 2>/dev/null || true)
-        worktree=$(awk -F= '$1=="worktree" {print $2}' "$meta")
-        branch=$(awk -F= '$1=="branch" {print $2}' "$meta")
-        report=$(crew_report_path "$slug")
-        # Authoritative lifecycle state (the source of truth), with the live
-        # agent probe shown separately and clearly labelled.
-        state=$(crew_state_get "$root" "$slug")
-        live=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
-        [ -n "$live" ] || live=unknown
-        if [ -n "$worktree" ] && [ -d "$worktree" ]; then
-            if crew_worktree_clean "$worktree"; then
-                cleanliness=clean
-            else
-                cleanliness=dirty
-            fi
-        else
-            cleanliness=missing
-        fi
-        if [ -f "$report" ]; then
-            report_state=yes
-        else
-            report_state=no
-        fi
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$slug" "$state" "$live" "$worktree" "$branch" "$report_state"
-    done
-}
-
-crew_audit() {
-    base=$(crew_base)
-    [ -d "$base" ] || {
-        printf 'no crew state\n'
-        return 0
-    }
-    root=$(repo_root)
-    for meta in "$base"/*/meta; do
-        [ -f "$meta" ] || continue
-        slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        pane=$(crew_term_field "$slug" block 2>/dev/null || true)
-        session=$(crew_term_field "$slug" session 2>/dev/null || true)
-        worktree=$(awk -F= '$1=="worktree" {print $2}' "$meta")
-        branch=$(awk -F= '$1=="branch" {print $2}' "$meta")
-        report=$(crew_report_path "$slug")
-        state=$(crew_state_get "$root" "$slug")
-        live=$(crew_backend_run "$slug" backend_agent_status "$session" "$pane")
-        [ -n "$live" ] || live=unknown
-        if [ -n "$worktree" ] && [ -d "$worktree" ]; then
-            if crew_worktree_clean "$worktree"; then
-                cleanliness=clean
-            else
-                cleanliness=dirty
-            fi
-        else
-            cleanliness=missing
-        fi
-        if [ -f "$report" ]; then
-            report_state=ready
-        else
-            report_state=missing
-        fi
-        printf '%s\n' "- $slug: state=$state, live=$live, worktree=$cleanliness, branch=$branch, report=$report_state"
-        if [ "$cleanliness" = dirty ]; then
-            printf '  worktree: %s\n' "$worktree"
-        fi
-        # Delivery observability: unacked inbox records, their age, and the
-        # current ring-attempt count, so a stuck crew is visible without
-        # reading raw files.
-        inbox=$(inbox_dir "$root" "$slug")
-        if [ -d "$inbox" ]; then
-            pending=0
-            for f in "$inbox"/*.msg; do
-                [ -f "$f" ] || continue
-                pending=$((pending + 1))
-                seq=$(basename "$f" .msg)
-                at=$(awk -F= '$1=="at"{print $2; exit}' "$f")
-                set -- $(inbox_ring_state_get "$root" "$slug" "$seq")
-                attempts=${1:-0}
-                e=$(iso_epoch "$at" || true)
-                if [ -n "$e" ]; then age=$(( $(date +%s) - e )); else age=unknown; fi
-                printf '  inbox %s: age=%ss attempts=%s\n' "$seq" "$age" "$attempts"
-            done
-            esc=$(ls "$(inbox_escalated_dir "$root" "$slug")" 2>/dev/null | wc -l | tr -d ' ')
-            [ "$esc" = 0 ] || printf '  escalated: %s unacked record(s)\n' "$esc"
-        fi
-    done
-}
-
-crew_checkpoint() {
-  [ "$#" -ge 2 ] || { printf 'usage: ak crew-checkpoint <slug> <item text...>\n' >&2; exit 2; }
-  slug=$(slugify "$1")
-  shift
-  root=$(crew_root)
-  meta="$root/.agent-kit/crew/$slug/meta"
-  [ -f "$meta" ] || { printf 'unknown crew: %s\n' "$slug" >&2; exit 1; }
-  prog="$root/.agent-kit/crew/$slug/progress.tsv"
-  mkdir -p "$(dirname "$prog")"
-  if [ ! -f "$prog" ]; then
-    printf 'timestamp\titem\n' >"$prog"
-  fi
-  item=$*
-  item=$(printf '%s' "$item" | tr '\t\n' '  ')
-  printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$item" >>"$prog"
-  printf 'crew checkpoint: %s\n' "$slug"
-}
-
-crew_cost() {
-    [ "$#" -ge 2 ] || {
-        printf 'usage: ak crew-cost <slug> <usd|unknown> [note...]\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
-    amount=$2
-    shift 2
-    root=$(crew_root)
-    meta="$root/.agent-kit/crew/$slug/meta"
-    [ -f "$meta" ] || {
-        printf 'unknown crew: %s\n' "$slug" >&2
-        exit 1
-    }
-    currency=${AK_COST_CURRENCY:-USD}
-    cost="$root/.agent-kit/crew/$slug/cost.tsv"
-    mkdir -p "$(dirname "$cost")"
-    if [ ! -f "$cost" ]; then
-        printf 'timestamp\tslug\tamount\tcurrency\tprovider\tmodel\tsession\tnote\n' >"$cost"
-    fi
-    note=$*
-    note=$(printf '%s' "$note" | tr '\t\n' '  ')
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        "$slug" \
-        "$amount" \
-        "$currency" \
-        "${PI_PROVIDER:-${AK_PROVIDER:-unknown}}" \
-        "${PI_MODEL:-${AK_MODEL:-unknown}}" \
-        "${PI_SESSION_ID:-unknown}" \
-        "$note" >>"$cost"
-    printf 'crew cost logged: %s\n' "$slug"
-    printf 'cost: %s\n' "$cost"
-}
-
-crew_cost_summary() {
-    base=$(crew_base)
-    [ -d "$base" ] || {
-        printf 'no crew state\n'
-        return 0
-    }
-    found=0
-    total=0
-    printf 'slug\tentries\tknown_total\tunknown_entries\tcurrency\n'
-    for meta in "$base"/*/meta; do
-        [ -f "$meta" ] || continue
-        slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        cost=$(crew_cost_path "$slug")
-        [ -f "$cost" ] || continue
-        found=1
-        awk -F '\t' -v slug="$slug" '
-      NR == 1 {next}
-      $3 ~ /^[0-9]+([.][0-9]+)?$/ {sum += $3; known += 1; currency = $4; next}
-      {unknown += 1; if (currency == "") currency = $4}
-      END {printf "%s\t%d\t%.6f\t%d\t%s\n", slug, known + unknown, sum, unknown, (currency == "" ? "USD" : currency)}
-    ' "$cost"
-        crew_sum=$(awk -F '\t' 'NR > 1 && $3 ~ /^[0-9]+([.][0-9]+)?$/ {sum += $3} END {printf "%.6f", sum}' "$cost")
-        total=$(awk -v a="$total" -v b="$crew_sum" 'BEGIN {printf "%.6f", a + b}')
-    done
-    [ "$found" = 1 ] || {
-        printf 'no crew cost logs\n'
-        return 0
-    }
-    printf 'TOTAL\t-\t%.6f\t-\t%s\n' "$total" "${AK_COST_CURRENCY:-USD}"
-}
-
-crew_cost_prompt() {
-    base=$(crew_base)
-    [ -d "$base" ] || {
-        printf 'no crew state\n'
-        return 0
-    }
-    ak_cmd=$(self_path)
-    custom=$*
-    sent=0
-    for meta in "$base"/*/meta; do
-        [ -f "$meta" ] || continue
-        slug=$(awk -F= '$1=="slug" {print $2}' "$meta")
-        pane=$(crew_term_field "$slug" block 2>/dev/null || true)
-        session=$(crew_term_field "$slug" session 2>/dev/null || true)
-        [ -n "$pane" ] || continue
-        message="Please log current estimated spend with: $ak_cmd crew-cost $slug <usd|unknown> \"model/session, token estimate if known, and what work the spend covered\". ${custom:-}"
-        crew_backend_run "$slug" backend_pane_send "$session" "$pane" "$message" >/dev/null 2>&1 || continue
-        sent=$((sent + 1))
-    done
-    printf 'cost prompts sent: %s\n' "$sent"
-}
-
-crew_note() {
-    root=$1 slug=$2
-    shift 2
-    msg=$*
-    notes="$root/.agent-kit/crew/$slug/notes.md"
-    mkdir -p "$(dirname "$notes")"
-    printf -- '- %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s' "$msg" | tr '\t\n' '  ')" >>"$notes"
-    chat_append "$root" "$slug" worker "note: $msg"
-    printf 'note recorded for crew %s (state unchanged)\n' "$slug"
-}
-
-crew_report() {
-    note=0
-    if [ "${1:-}" = "--note" ]; then
-        note=1
-        shift
-    fi
-    [ "$#" -ge 2 ] || {
-        printf 'usage: ak crew-report [--note] <slug> <message text...>\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
-    shift
-    root=$(crew_root)
-    if [ "$note" = 1 ]; then
-        crew_note "$root" "$slug" "$*"
-    else
-        chat_append "$root" "$slug" worker "report: $*"
-        crew_report_core "$root" "$slug" "$*"
-    fi
-}
-
-crew_resume() {
-  [ "$#" -ge 1 ] || { printf 'usage: ak crew-resume <slug>\n' >&2; exit 2; }
-  slug=$(slugify "$1")
-  meta=$(crew_meta_path "$slug")
-  [ -f "$meta" ] || { printf 'unknown crew: %s\n' "$slug" >&2; exit 1; }
-  prog=$(crew_progress_path "$slug")
-  if [ ! -f "$prog" ] || [ $(wc -l <"$prog") -le 1 ]; then
-    printf 'no checkpoints for crew: %s\n' "$slug"
-  else
-    printf '## Progress: %s\n\n' "$slug"
-    awk -F'\t' 'NR==1 {printf "%-20s  %s\n", $1, $2; printf "%-20s  %s\n", "--------------------", "-----"; next} {printf "%-20s  %s\n", $1, $2}' "$prog"
-  fi
-}
-
-# Supervisor path to retire a crew that will never report on its own (a
-# stuck, crashed, or wedged worker). Transitions spawning/running -> failed
-# under the per-crew lock and records the reason durably in the state file
-# (failed_at + one-line failed_reason). A failed crew is then retired with
-# `ak crew-finish --abandon` (no report required); it can never silently
-# flip back to running - only the state machine decides transitions.
-crew_fail() {
-    [ "$#" -ge 1 ] || {
-        printf 'usage: ak crew-fail <slug> [reason text...]\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
-    shift
-    reason=$*
-    [ -n "$reason" ] || reason='retired by supervisor (no reason given)'
-    root=$(repo_root)
-    meta=$(crew_meta_path "$slug")
-    [ -f "$meta" ] || { printf 'unknown crew: %s\n' "$slug" >&2; exit 1; }
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    cur=$(crew_state_get "$root" "$slug")
-    if [ "$cur" = failed ]; then
-        printf 'crew %s is already failed; retire it with: %s crew-finish --abandon %s\n' "$slug" "$(self_path)" "$slug" >&2
-        lock_release
-        exit 1
-    fi
-    if ! crew_state_valid_transition "$cur" failed; then
-        printf 'illegal crew state transition: %s -> failed (crew %s)\n' "$cur" "$slug" >&2
-        lock_release
-        exit 1
-    fi
-    crew_state_write "$root" "$slug" failed
-    # Record the reason durably as one flattened key=value line (last-wins).
-    f=$(crew_state_path "$root" "$slug")
-    tmp="$f.tmp-$$"
-    awk -F= -v r="failed_reason=$(printf '%s' "$reason" | tr '\t\n\r' '  ')" \
-        '$1!="failed_reason" {print} END{print r}' "$f" >"$tmp"
-    mv "$tmp" "$f"
-    lock_release
-    printf 'crew failed: %s (%s)\n' "$slug" "$reason"
-    printf 'retire it with: %s crew-finish --abandon %s\n' "$(self_path)" "$slug"
-}
-
-crew_finish() {
-    abandon=0
-    if [ "${1:-}" = "--abandon" ]; then
-        abandon=1
-        shift
-    fi
-    [ "$#" -ge 1 ] || {
-        printf 'usage: ak crew-finish [--abandon] <slug> [report text...]\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
-    shift
-    root=$(repo_root)
-    vcs=$(repo_vcs)
-    ak_cmd=$(self_path)
-    meta=$(crew_meta_path "$slug")
-    [ -f "$meta" ] || {
-        printf 'unknown crew: %s\n' "$slug" >&2
-        exit 1
-    }
-    worktree=$(crew_field "$slug" worktree)
-    branch=$(crew_field "$slug" branch)
-    tab=$(crew_term_field "$slug" block)
-    session=$(crew_term_field "$slug" session)
-    report=$(crew_report_path "$slug")
-    # Per-crew lock serializes finish against a concurrent ak done / crew-report,
-    # so finish can never tear down a worktree while a report is in flight.
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    state=$(crew_state_get "$root" "$slug")
-    case "$state" in
-    reported | done) : ;;
-    failed)
-        if [ "$abandon" != 1 ]; then
-            printf 'crew %s is in failed state; finish requires --abandon\n' "$slug" >&2
-            exit 1
-        fi
+    ak_push "$target" "$text" || rc=$?
+    case $rc in
+    0)
+        ak_meta_set "$cdir/meta" state running
+        ak_log "$cdir" brief-delivered "target=$target"
+        printf 'spawned %s in %s (target %s, brief delivered)\n' "$name" "$wt" "$target"
         ;;
     *)
-        printf 'crew %s is in state %s; a report (ak done / crew-report) is required before finish\n' "$slug" "$state" >&2
+        # Unconfirmed counts as not delivered here: a crew sitting idle without
+        # its brief is the silent-green failure this tool exists to prevent.
+        ak_meta_set "$cdir/meta" state spawn-failed
+        ak_log "$cdir" brief-undelivered "target=$target rc=$rc"
+        printf 'ak: error: the brief was NOT delivered to %s (rc %s); crew %s is marked spawn-failed\n' \
+            "$target" "$rc" "$name" >&2
         exit 1
         ;;
     esac
-    # Abandoning a FAILED crew: it never got to report (failed spawn, or a
-    # supervisor-failed stuck worker), so no report is required; its tab and
-    # VCS workspace may already be gone, and its worktree may be missing
-    # entirely (e.g. dead after a machine move) - retirement must not wedge
-    # on any of those. Guards that protect salvageable work stay in force:
-    # a dirty worktree and a non-empty jj workspace change still refuse.
-    abandon_failed=0
-    [ "$state" = failed ] && [ "$abandon" = 1 ] && abandon_failed=1
-    if [ "$#" -gt 0 ]; then
-        mkdir -p "$(dirname "$report")"
-        cat >"$report" <<EOF
-# Crew report: $slug
-
-$*
-EOF
-    elif [ ! -f "$report" ] && [ "$abandon_failed" != 1 ]; then
-        printf 'report missing for crew: %s\n' "$slug" >&2
-        printf 'write one with: %s crew-report %s "summary..."\n' "$ak_cmd" "$slug" >&2
-        exit 1
-    fi
-    if crew_worktree_clean "$worktree"; then
-        rc=0
-    else
-        rc=$?
-    fi
-    if [ "$rc" != 0 ]; then
-        if [ "$rc" = 2 ]; then
-            if [ "$abandon_failed" = 1 ]; then
-                printf 'crew worktree is missing; abandoning anyway: %s\n' "$worktree" >&2
-            else
-                printf 'crew worktree is missing (not dirty): %s\n' "$worktree" >&2
-                exit 1
-            fi
-        else
-            printf 'crew worktree is dirty; review before finishing: %s\n' "$worktree" >&2
-            if [ "$vcs" = jj ]; then
-                jj -R "$worktree" status --no-pager >&2 || true
-            else
-                git -C "$worktree" status --short >&2 || true
-            fi
-            exit 1
-        fi
-    fi
-    jj_change=
-    jj_change_merged=0
-    if [ "$vcs" = jj ]; then
-        jj_change=$(crew_field "$slug" jj_change 2>/dev/null || true)
-        [ -n "$jj_change" ] || jj_change=$(jj_current_change_id "$worktree" 2>/dev/null || true)
-        if [ -n "$jj_change" ] && jj -R "$root" log --no-graph -r "$jj_change" -T 'change_id.short()' --no-pager >/dev/null 2>&1; then
-            if ! jj_change_empty "$root" "$jj_change"; then
-                # Merge-aware guard: a non-empty change is still safe to finish
-                # past when it is already contained in the main line - the work
-                # is part of history and no teardown can lose it. ak has no
-                # repo-configured main-bookmark notion, so the conventional
-                # `master` bookmark is used here. A merged change is preserved
-                # as-is, so the empty-change description guard below does not
-                # apply to it.
-                if [ -n "$(jj -R "$root" log --no-graph -r "present($jj_change) & ::master" -T 'change_id.short()' --no-pager 2>/dev/null)" ]; then
-                    jj_change_merged=1
-                    printf 'jj workspace change is merged into the main line; proceeding with finish: %s\n' "$jj_change" >&2
-                else
-                    printf 'jj workspace change is not empty and not merged into the main line; leaving crew intact: %s\n' "$jj_change" >&2
-                    exit 1
-                fi
-            else
-                desc=$(jj_change_description "$root" "$jj_change")
-                if [ "$desc" != "agent-kit crew: $slug" ]; then
-                    printf 'jj workspace change description did not match; leaving crew intact: %s\n' "$jj_change" >&2
-                    exit 1
-                fi
-            fi
-        fi
-    fi
-    if [ -n "$tab" ]; then
-        close_backend=$(crew_backend "$slug")
-        if [ "$close_backend" = herdr ] && ! command -v herdr >/dev/null 2>&1; then
-            # Legacy: no herdr on PATH, so there is no tab of ours to close.
-            :
-        elif ! crew_backend_run "$slug" backend_tab_close "$session" "$tab"; then
-            if [ "$abandon_failed" = 1 ]; then
-                printf 'warning: could not close crew terminal for %s; abandoning anyway\n' "$slug" >&2
-            else
-                printf 'could not close crew terminal for %s\n' "$slug" >&2
-                exit 1
-            fi
-        fi
-    fi
-    if [ "$vcs" = jj ]; then
-        jj -R "$root" workspace forget "$slug" >/dev/null 2>&1 || {
-            if [ "$abandon_failed" = 1 ]; then
-                printf 'warning: could not forget jj workspace %s; abandoning anyway\n' "$slug" >&2
-            else
-                printf 'could not forget jj workspace %s\n' "$slug" >&2
-                exit 1
-            fi
-        }
-        # A non-empty merged change is kept via the main line; it must NOT be
-        # abandoned (jj_abandon_empty_change would refuse it and fail the
-        # finish halfway). Only empty crew changes are abandoned on teardown.
-        if [ "$jj_change_merged" != 1 ]; then
-            jj_abandon_empty_change "$root" "$jj_change" "agent-kit crew: $slug"
-        fi
-        rm -rf "$worktree" || {
-            printf 'could not remove workspace directory %s\n' "$worktree" >&2
-            exit 1
-        }
-    else
-        git_commits=
-        if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-            others=$(git -C "$root" for-each-ref --format='%(refname)' | grep -v "^refs/heads/$branch$" || true)
-            git_commits=$(git -C "$root" rev-list "$branch" --not $others 2>/dev/null || true)
-        fi
-        git -C "$root" worktree remove "$worktree" >/dev/null 2>&1 || {
-            if [ "$abandon_failed" = 1 ]; then
-                printf 'warning: could not remove worktree %s; abandoning anyway\n' "$worktree" >&2
-            else
-                printf 'could not remove worktree %s\n' "$worktree" >&2
-                exit 1
-            fi
-        }
-        git -C "$root" branch -D "$branch" >/dev/null 2>&1 || true
-        if [ -n "$git_commits" ]; then
-            unreachable=$(git -C "$root" fsck --unreachable --no-reflogs 2>/dev/null | awk '$2=="commit"{print $3}' | sort -u)
-            prune_ok=1
-            for c in $git_commits; do
-                if ! printf '%s\n' "$unreachable" | grep -qxF "$c"; then
-                    printf 'warning: crew commit still referenced elsewhere; skipping prune: %s\n' "$c" >&2
-                    prune_ok=0
-                    break
-                fi
-            done
-            if [ "$prune_ok" = 1 ]; then
-                git -C "$root" prune --expire=now >/dev/null 2>&1 || true
-                printf 'pruned crew commits: %s\n' "$git_commits"
-            fi
-        fi
-    fi
-    crew_state_write "$root" "$slug" done
-    lock_release
-    printf 'crew finished: %s\n' "$slug"
-    if [ -f "$report" ]; then
-        printf 'report: %s\n' "$report"
-    else
-        printf 'report: none (abandoned failed crew without a report)\n'
-    fi
 }
 
-crew_meta_field() {
-    crew_field "$1" "$2"
-}
-
-crew_peek() {
-    [ "$#" -ge 1 ] || {
-        printf 'usage: ak crew-peek <slug> [lines]\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
-    lines=${2:-80}
-    pane=$(crew_term_field "$slug" block)
-    session=$(crew_term_field "$slug" session)
-    crew_backend_run "$slug" backend_pane_read "$session" "$pane" "$lines"
-}
-
-crew_send() {
-    id=
-    delivery=ack-required
-    expect_reply=0
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-        --id) [ "$#" -ge 2 ] || { printf 'usage: --id <id>\n' >&2; exit 2; }; id=$2; shift 2 ;;
-        --fire-and-forget) delivery=fire-and-forget; shift ;;
-        --expect-reply) expect_reply=1; shift ;;
-        --*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
-        *) break ;;
-        esac
-    done
-    [ "$#" -ge 2 ] || {
-        printf 'usage: ak crew-send [--id <id>] [--fire-and-forget] [--expect-reply] <slug> <message text...>\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
+cmd_send() {
+    [ $# -ge 1 ] || die "usage: ak send <name> <text...>"
+    name=$1
     shift
-    root=$(repo_root)
-    meta=$(crew_meta_path "$slug")
-    [ -f "$meta" ] || { printf 'unknown crew: %s\n' "$slug" >&2; exit 1; }
-    msg=$*
-    if [ "$expect_reply" = 1 ] && [ "$delivery" = fire-and-forget ]; then
-        printf 'error: --expect-reply requires ack-required delivery (drop --fire-and-forget)\n' >&2
-        exit 2
-    fi
-    [ -n "$id" ] || id=$(rand_hex)
-    at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    inbox=$(inbox_dir "$root" "$slug")
-    # Advance the re-ring ladder and pending-reply recovery for this crew
-    # before delivering, so unacked/uncorrelated outstanding messages make
-    # progress on every steer. This is the synchronous trigger that makes the
-    # bounded-retry guarantee operational (there is no background watcher).
-    inbox_sweep "$root" "$slug" || true
-    pending_sweep "$root" "$slug" || true
-    corr=
-    body=$msg
-    if [ "$expect_reply" = 1 ]; then
-        corr=$(rand_hex)
-        pending_create "$root" "$slug" "$corr" "$msg"
-        body="$msg
-corr=$corr"
-    fi
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    # Idempotency: the same delivery id never creates a duplicate record. The
-    # re-check happens under the lock so two concurrent same-id sends cannot
-    # both pass the pre-lock scan and both write.
-    if existing=$(inbox_find_by_id "$root" "$slug" "$id"); then
-        lock_release
-        printf 'already delivered (id=%s): %s\n' "$id" "$existing"
-        inbox_ring "$root" "$slug" "$(inbox_doorbell_line "$inbox")" >/dev/null 2>&1 || true
-        exit 0
-    fi
-    if ! seq=$(inbox_write "$root" "$slug" "$id" "$at" "$delivery" "$body"); then
-        lock_release
-        printf 'error: could not write inbox record for crew %s\n' "$slug" >&2
+    if [ $# -gt 0 ]; then body=$*; else body=$(cat); fi
+    [ -n "$body" ] || die "empty message"
+    root=$(ak_root)
+    cdir="$root/.ak/crew/$name"
+    [ -d "$cdir" ] || die "no such crew: $name"
+    target=$(ak_field "$cdir/meta" target)
+    [ -n "$target" ] || die "crew $name has no target (spawn-failed?)"
+    mkdir -p "$cdir/inbox/handled"
+
+    # Monotonic id, created exclusively so two senders cannot take the same one.
+    seq=
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        seq=$(ak_inbox_next "$cdir/inbox")
+        file="$cdir/inbox/$seq.md"
+        record=$(printf 'id=%s\nsent_at=%s\nstate=undelivered\ntarget=%s\n---\n%s\n' \
+            "$seq" "$(ak_now)" "$target" "$body")
+        if (set -C; printf '%s\n' "$record" >"$file") 2>/dev/null; then break; fi
+        tries=$((tries + 1))
+        seq=
+    done
+    [ -n "$seq" ] || die "could not allocate an inbox id in $cdir/inbox"
+
+    preview=$(printf '%s\n' "$body" | ak_one_line | cut -c1-200)
+    text="[ak $name] message #$seq: $preview -- read $file, act, then ack: mv $file $cdir/inbox/handled/"
+    rc=0
+    ak_push "$target" "$text" || rc=$?
+    case $rc in
+    0)
+        ak_msg_state "$file" delivered
+        ak_log "$cdir" delivered "id=$seq target=$target"
+        printf 'sent %s -> %s (#%s, delivered)\n' "$name" "$target" "$seq"
+        ;;
+    12)
+        ak_msg_state "$file" unconfirmed
+        ak_log "$cdir" unconfirmed "id=$seq target=$target"
+        printf 'sent %s -> %s (#%s, typed but the wake was NOT confirmed)\n' "$name" "$target" "$seq"
+        ;;
+    10)
+        ak_log "$cdir" undelivered "id=$seq target=$target not a proven live agent"
+        printf 'ak: error: %s is not a proven live agent; nothing was typed. message kept undelivered at %s\n' \
+            "$target" "$file" >&2
         exit 1
-    fi
-    if [ "$delivery" = ack-required ]; then
-        inbox_ring_initial "$root" "$slug" "$seq" || true
-    fi
-    lock_release
-    chat_append "$root" "$slug" primary "$msg"
-    printf 'sent to crew %s: inbox seq %s (%s)\n' "$slug" "$seq" "$delivery"
-    if [ "$expect_reply" = 1 ]; then
-        printf 'pending reply armed: corr=%s\n' "$corr"
-    fi
+        ;;
+    13)
+        ak_log "$cdir" undelivered "id=$seq no transport"
+        printf 'no transport; written to %s\n' "$file"
+        ;;
+    *)
+        ak_log "$cdir" undelivered "id=$seq target=$target rc=$rc"
+        printf 'ak: error: wake failed for %s (rc %s); message kept undelivered at %s\n' \
+            "$target" "$rc" "$file" >&2
+        exit 1
+        ;;
+    esac
 }
 
-# Drive the re-ring ladder and pending-reply recovery for one crew. This is
-# the synchronous trigger for the bounded retry/ack machinery (no watcher).
-crew_sweep() {
-    root=$(repo_root)
-    if [ "$#" -eq 0 ]; then
-        base=$(crew_base)
-        [ -d "$base" ] || { printf 'no crews to sweep\n'; return 0; }
-        swept=0
-        for meta in "$base"/*/meta; do
-            [ -f "$meta" ] || continue
-            slug=$(awk -F= '$1=="slug" {print $2; exit}' "$meta")
-            [ -n "$slug" ] || continue
-            inbox_sweep "$root" "$slug"
-            pending_sweep "$root" "$slug"
-            swept=$((swept + 1))
-        done
-        printf 'crew swept: %s crew(s)\n' "$swept"
-        return 0
-    fi
-    slug=$(slugify "$1")
-    meta=$(crew_meta_path "$slug")
-    [ -f "$meta" ] || { printf 'unknown crew: %s\n' "$slug" >&2; exit 1; }
-    inbox_sweep "$root" "$slug"
-    pending_sweep "$root" "$slug"
-    printf 'crew swept: %s\n' "$slug"
+cmd_done() {
+    name=$(ak_crew_name) || die "not a crew worktree (no .ak-crew); set AK_CREW"
+    root=$(ak_root)
+    cdir="$root/.ak/crew/$name"
+    [ -d "$cdir" ] || die "no crew record: $cdir"
+    if [ $# -gt 0 ]; then body=$*; else body=$(cat); fi
+    [ -n "$body" ] || die "empty report; pass text or pipe it on stdin"
+
+    printf '%s\n' "$body" >"$cdir/report.md"
+    ak_meta_set "$cdir/meta" state done
+    ak_log "$cdir" done "report written"
+    target=$(ak_primary_target || true)
+    [ -n "$target" ] || die "no primary bound; report kept at $cdir/report.md"
+    first=$(printf '%s\n' "$body" | awk 'NF { print; exit }' | cut -c1-160)
+    rc=0
+    ak_push "$target" "[ak $name] done: $first (report: $cdir/report.md)" || rc=$?
+    case $rc in
+    0)
+        ak_log "$cdir" delivered "report -> $target"
+        printf 'done: report delivered to the primary at %s\n' "$target"
+        ;;
+    12)
+        ak_log "$cdir" unconfirmed "report -> $target"
+        printf 'done: report written to %s and typed into %s, but the wake was NOT confirmed\n' \
+            "$cdir/report.md" "$target"
+        ;;
+    13)
+        ak_log "$cdir" undelivered "report no transport"
+        printf 'no transport; report written to %s; the primary was not woken\n' "$cdir/report.md"
+        ;;
+    *)
+        ak_log "$cdir" undelivered "report -> $target rc=$rc"
+        printf 'ak: error: report written to %s but the primary at %s was NOT woken (rc %s)\n' \
+            "$cdir/report.md" "$target" "$rc" >&2
+        exit 1
+        ;;
+    esac
 }
 
-# The worker-side acknowledgement: move an inbox record to handled/. The move
-# IS the acknowledgement. Worktree-safe like `ak done`/`ak reply`.
-ak_ack() {
-    slug=
-    target=
-    if is_worker; then
-        marker=$(role_marker_path)
-        slug=$(role_field "$marker" slug)
-    fi
-    if [ "$#" -ge 1 ]; then
-        arg=$1
-        shift
-        if [ -n "$slug" ]; then
-            target=$arg
-        else
-            slug=$(slugify "$arg")
-            target=${1:-}
-        fi
-    fi
-    [ -n "$slug" ] || {
-        printf 'usage: ak ack [<slug>] [<seq|path>]\n' >&2
-        exit 2
-    }
-    root=$(crew_root)
-    inbox=$(inbox_dir "$root" "$slug")
-    [ -d "$inbox" ] || { printf 'no inbox for crew: %s\n' "$slug" >&2; exit 1; }
-    if [ -n "$target" ]; then
-        case "$target" in
-        *.msg) f=$target ;;
-        [0-9]*) f="$inbox/$(printf '%03d' "$target").msg" ;;
-        *) f="$inbox/$target.msg" ;;
-        esac
-        if [ ! -f "$f" ] && [ -f "$inbox/handled/$(basename "$f")" ]; then
-            printf 'already acked: %s\n' "$(basename "$f" .msg)"
-            exit 0
-        fi
-        [ -f "$f" ] || { printf 'no such inbox record: %s\n' "$target" >&2; exit 1; }
-        inbox_ack_one "$root" "$slug" "$f"
-    else
-        found=0
-        for f in "$inbox"/*.msg; do
+cmd_ls() {
+    base="$(ak_root)/.ak/crew"
+    if [ ! -d "$base" ]; then printf 'no crews\n'; return 0; fi
+    printf '%-18s %-13s %-7s %-6s %-4s %-5s %s\n' CREW STATE UNREAD UNDLV UNC AGE FLAGS
+    for cdir in "$base"/*/; do
+        [ -d "$cdir" ] || continue
+        cdir=${cdir%/}
+        state=$(ak_field "$cdir/meta" state); state=${state:-unknown}
+        counts=$(awk -F= '
+            FNR == 1 { unread++ }
+            FNR < 4 && $1 == "state" && $2 == "undelivered" { undlv++ }
+            FNR < 4 && $1 == "state" && $2 == "unconfirmed" { unc++ }
+            END { print unread + 0, undlv + 0, unc + 0 }' "$cdir"/inbox/*.md 2>/dev/null || true)
+        set -- $counts
+        unread=${1:-0} undlv=${2:-0} unc=${3:-0}
+        oldest=0
+        for f in "$cdir"/inbox/*.md; do
             [ -f "$f" ] || continue
-            case "$(basename "$f" .msg)" in [0-9]*) ;; *) continue ;; esac
-            inbox_ack_one "$root" "$slug" "$f"
-            found=1
+            m=$(ak_mtime "$f")
+            if [ "$m" -gt 0 ] && { [ "$oldest" -eq 0 ] || [ "$m" -lt "$oldest" ]; }; then
+                oldest=$m
+            fi
         done
-        [ "$found" = 1 ] || printf 'no pending messages for crew %s\n' "$slug"
-    fi
-}
-
-inbox_ack_one() {
-    root=$1 slug=$2 f=$3
-    handled=$(inbox_handled_dir "$root" "$slug")
-    mkdir -p "$handled"
-    seq=$(basename "$f" .msg)
-    lock_acquire "$root/.agent-kit/locks/crew-$slug.lock"
-    if [ ! -f "$f" ]; then
-        # Already moved by a concurrent ack (idempotent re-ack).
-        lock_release
-        printf 'already acked: %s\n' "$seq"
-        return 0
-    fi
-    mv "$f" "$handled/$seq.msg" || {
-        lock_release
-        printf 'ack failed for %s\n' "$seq" >&2
-        return 1
-    }
-    inbox_ring_state_del "$root" "$slug" "$seq"
-    lock_release
-    printf 'acked: %s\n' "$seq"
-}
-
-# --- backend seam -----------------------------------------------------------
-# All session-backend interactions go through backend_* wrappers so a backend
-# can be added by implementing these cases without touching the command
-# functions. Crews run under "herdr" (legacy) or "hc" (herdr-core); which one
-# is selected per crew from its meta `backend=` field, and defaults to what the
-# current environment says.
-#
-# The primary is NOT a crew: where the supervisor lives comes from
-# `.agent-kit/primary` (backend=rex|hc|herdr) and is dispatched by primary_wake,
-# never from backend_kind. That split is what keeps a Rex primary wakeable by
-# hc crews.
-
-# Which runtime runs crews for this invocation. An explicit AK_BACKEND wins,
-# then the terminal ak runs inside, then the legacy herdr default (kept until
-# the runtime is fully migrated; a plain shell and a Rex block both land here).
-backend_kind() {
-    if [ -n "${AK_BACKEND:-}" ]; then
-        printf '%s' "$AK_BACKEND"
-        return 0
-    fi
-    if [ -n "${HC_TERMINAL_ID:-}" ]; then
-        printf 'hc'
-        return 0
-    fi
-    if [ -n "${HERDR_PANE_ID:-}" ]; then
-        printf 'herdr'
-        return 0
-    fi
-    printf 'herdr'
-}
-
-backend_require() {
-    case "$(backend_kind)" in
-    herdr)
-        need herdr >/dev/null
-        ;;
-    hc)
-        need hc >/dev/null
-        ;;
-    *)
-        printf 'unsupported AK_BACKEND: %s (crew runtimes: "herdr", "hc"; "rex" is a primary-injector backend, not a crew runtime)\n' "$(backend_kind)" >&2
-        exit 1
-        ;;
-    esac
-}
-
-# The address of the terminal ak is running inside, for the selected backend.
-# Empty in a plain shell: hc can drive terminals from outside one, so this is
-# an identity, not a requirement.
-backend_self_target() {
-    case "$(backend_kind)" in
-    hc) printf '%s' "${HC_TERMINAL_ID:-}" ;;
-    herdr) printf '%s' "${HERDR_PANE_ID:-}" ;;
-    esac
-}
-
-# Whether backend_pane_send already submits the text (hc pastes AND presses
-# Enter in one call), in which case callers must not press Enter again.
-backend_send_includes_submit() {
-    [ "$(backend_kind)" = hc ]
-}
-
-# Start a crew terminal and set TERM_CREATED_{SESSION,WINDOW,BLOCK,AGENT_KIND}
-# for the caller. $1 is the slug, $2 the worktree, the rest is the crew command
-# as one shell string (the same contract AK_CREW_COMMAND has always had).
-backend_spawn_crew() {
-    spawn_slug=$1
-    spawn_cwd=$2
-    shift 2
-    spawn_cmd=$*
-    TERM_CREATED_SESSION=
-    TERM_CREATED_WINDOW=
-    TERM_CREATED_BLOCK=
-    TERM_CREATED_AGENT_KIND=
-    case "$(backend_kind)" in
-    herdr)
-        AK_TAB_AGENT_NAME="${AK_TAB_AGENT_NAME:-}" herdr_tab_create "crew-$spawn_slug" "$spawn_cwd" "$spawn_cmd"
-        TERM_CREATED_SESSION=$HERDR_CREATED_SESSION
-        TERM_CREATED_WINDOW=$HERDR_CREATED_TAB
-        TERM_CREATED_BLOCK=$HERDR_CREATED_PANE
-        TERM_CREATED_AGENT_KIND=${HERDR_CREATED_AGENT_KIND:-}
-        ;;
-    hc)
-        [ -d "$spawn_cwd" ] || {
-            printf 'cwd does not exist: %s\n' "$spawn_cwd" >&2
-            return 1
-        }
-        # --bg keeps the crew's screen off the caller's stdout. --keep leaves a
-        # shell in place if the program is lost (evidence survives, the command
-        # is never re-run). --no-parent/--no-notify keep hc out of ak's own
-        # wake contract: ak owns the lifecycle and the durable report, and hc
-        # must not type a second unrecorded report into a parent agent.
-        #
-        # The crew command is a shell string (AK_CREW_COMMAND), so it runs
-        # through `sh -c` exactly like herdr's `pane run` types it into a
-        # shell; hc still reports the program it ends up running as its
-        # foreground.
-        spawn_out=$(hc run --bg --name "crew-$spawn_slug" --cwd "$spawn_cwd" --json --no-parent --no-notify --keep -- sh -c "$spawn_cmd" 2>&1) || {
-            printf 'error: hc could not start the crew terminal: %s\n' "$spawn_out" >&2
-            return 1
-        }
-        TERM_CREATED_BLOCK=$(printf '%s' "$spawn_out" | jq -r '.address // empty' 2>/dev/null || true)
-        [ -n "$TERM_CREATED_BLOCK" ] || {
-            printf 'error: hc run did not report a terminal address: %s\n' "$spawn_out" >&2
-            return 1
-        }
-        # Label the terminal so supervision is a label lookup, not a guess from
-        # the terminal name.
-        hc label "$TERM_CREATED_BLOCK" "crew=$spawn_slug" >/dev/null 2>&1 || {
-            printf 'error: could not label hc terminal %s as crew=%s\n' "$TERM_CREATED_BLOCK" "$spawn_slug" >&2
-            return 1
-        }
-        printf 'created hc terminal %s (crew %s)\n' "$TERM_CREATED_BLOCK" "$spawn_slug"
-        ;;
-    *) backend_require ;;
-    esac
-}
-
-backend_notify() {
-    session=$1
-    title=$2
-    body=$3
-    [ "${AK_NO_NOTIFY:-0}" = 1 ] && return 0
-    case "$(backend_kind)" in
-    herdr)
-        command -v herdr >/dev/null 2>&1 || return 0
-        herdr notification show "$title" --body "$body" --sound done --session "$session" >/dev/null 2>&1 || true
-        ;;
-    *) return 0 ;;
-    esac
-}
-
-backend_wake() {
-    session=$1
-    target=$2
-    message=$3
-    case "$(backend_kind)" in
-    herdr)
-        command -v herdr >/dev/null 2>&1 || return 1
-        # Probe the target's agent liveness first. Where an agent surface is
-        # available, submit a full agent turn: `herdr agent prompt` on herdr
-        # >= 0.9, or legacy `herdr agent send` (literal text honoring the
-        # pane's bracketed-paste mode) plus an explicit Enter. A plain
-        # non-agent shell pane is the only fallback for raw pane input, and
-        # that fallback is logged so a dead agent is never silently reported
-        # as a successful wake.
-        status=$(backend_agent_status "$session" "$target")
-        case "$status" in
-        idle | working | blocked | done)
-            if herdr_agent_prompt_supported; then
-                if ! herdr agent prompt "$target" "$message" --session "$session" >/dev/null 2>&1; then
-                    printf 'error: wake send failed for agent target %s\n' "$target" >&2
-                    return 1
-                fi
-            else
-                if ! herdr agent send "$target" "$message" --session "$session" >/dev/null 2>&1; then
-                    printf 'error: wake send failed for agent target %s\n' "$target" >&2
-                    return 1
-                fi
-                if ! herdr pane send-keys "$target" enter --session "$session" >/dev/null 2>&1; then
-                    printf 'error: wake submitted to agent %s but the submit key was not confirmed\n' "$target" >&2
-                    return 2
-                fi
+        age=- secs=0
+        if [ "$oldest" -gt 0 ]; then
+            secs=$(($(date +%s) - oldest))
+            if [ "$secs" -lt 0 ]; then secs=0; fi
+            age="${secs}s"
+            if [ "$secs" -ge 3600 ]; then age="$((secs / 3600))h"
+            elif [ "$secs" -ge 60 ]; then age="$((secs / 60))m"
             fi
-            # Delivering the turn only proves the text reached the pane, not
-            # that the agent accepted the prompt. Wait for the agent to enter
-            # the working state so a swallowed submit or a wedged agent is
-            # reported as unconfirmed instead of a false success. An agent
-            # already mid-turn is already working, so the wait returns at
-            # once and the steer is queued for the agent's next turn.
-            wait_state_flag=--status
-            herdr_agent_wait_until_supported && wait_state_flag=--until
-            if ! herdr agent wait "$target" "$wait_state_flag" working --timeout "${AK_WAKE_ACCEPT_TIMEOUT:-8000}" --session "$session" >/dev/null 2>&1; then
-                printf 'error: wake was submitted to agent %s but it did not enter working state within %sms (not confirmed accepted)\n' "$target" "${AK_WAKE_ACCEPT_TIMEOUT:-8000}" >&2
-                return 2
-            fi
-            return 0
-            ;;
-        *)
-            # Raw pane input is not a wake: it types into whatever program
-            # happens to hold the target and cannot be confirmed. It runs here
-            # only when the caller opts in explicitly. Before that gate it ran
-            # on any unverified target, pasted a crew report into an nvim
-            # buffer editing a terraform file in a staging checkout and still
-            # returned success - a false delivered report, plus keystrokes in
-            # an unrelated program.
-            if [ "${AK_WAKE_RAW_FALLBACK:-0}" != 1 ]; then
-                printf 'error: primary target %s is not a live agent (status: %s); refusing raw pane input\n' "$target" "$status" >&2
-                printf 'error: raw pane wake is opt-in and disabled (set AK_WAKE_RAW_FALLBACK=1 to allow it); recording the wake as undelivered\n' >&2
-                return 1
-            fi
-            printf 'warning: raw pane wake fallback explicitly enabled (AK_WAKE_RAW_FALLBACK=1); typing into %s (status: %s) with no agent to confirm against\n' "$target" "$status" >&2
-            if ! herdr pane send-text "$target" "$message" --session "$session" >/dev/null 2>&1; then
-                printf 'error: raw pane wake send failed for target %s (no agent registered)\n' "$target" >&2
-                return 1
-            fi
-            if ! herdr pane send-keys "$target" enter --session "$session" >/dev/null 2>&1; then
-                printf 'error: raw pane wake submitted to %s but the submit key was not confirmed\n' "$target" >&2
-                return 2
-            fi
-            return 0
-            ;;
-        esac
-        ;;
-    hc)
-        command -v hc >/dev/null 2>&1 || return 1
-        [ -n "$target" ] || {
-            printf 'error: no hc target to wake\n' >&2
-            return 1
-        }
-        status=$(backend_agent_status '' "$target")
-        case "$status" in
-        blocked)
-            # hc refuses a send to a blocked terminal unless --force, and a
-            # blocked agent is waiting for a person: never force it, escalate.
-            printf 'error: hc target %s is blocked (waiting for a person); hc refuses the wake without --force and ak never forces; escalate instead\n' "$target" >&2
-            return 1
-            ;;
-        agent_not_found | exited)
-            printf 'error: hc target %s is not a live agent (status: %s); not injecting\n' "$target" "$status" >&2
-            return 1
-            ;;
-        esac
-        before=$status
-        # hc send pastes the text AND presses Enter in one call, so there is no
-        # separate submit key to send (a second Enter would submit an empty
-        # line) and no raw-input fallback to take.
-        send_rc=0
-        send_out=$(hc send "$target" "$message" 2>&1) || send_rc=$?
-        if [ "$send_rc" != 0 ]; then
-            case "$send_rc" in
-            9) printf 'error: hc target %s is blocked; hc refused the send and ak will not force it\n' "$target" >&2 ;;
-            11) printf 'error: hc target %s has finished; not injecting\n' "$target" >&2 ;;
-            3) printf 'error: hc target %s was not found; not injecting\n' "$target" >&2 ;;
-            *) printf 'error: wake send failed for hc target %s (exit %s): %s\n' "$target" "$send_rc" "$send_out" >&2 ;;
-            esac
-            return 1
         fi
-        # `hc wait <t>` waits for the turn to END (up to its timeout), so it
-        # cannot prove acceptance promptly; the acceptance check ak needs is a
-        # bounded status poll. hc send already submitted, so there is nothing to
-        # re-press - an agent that never leaves its idle state is reported
-        # unconfirmed rather than nudged.
-        elapsed=0
-        while :; do
-            status=$(backend_agent_status '' "$target")
-            case "$status" in
-            working | blocked | error) return 0 ;;
-            done)
-                # A turn that started and finished inside the poll window is
-                # acceptance; a target that was already done and stayed done
-                # is not provable either way, so it keeps failing closed.
-                [ "$before" = done ] || return 0
-                ;;
-            agent_not_found | exited)
-                printf 'error: hc target %s vanished while the wake was being submitted (last status: %s)\n' "$target" "$status" >&2
-                return 1
-                ;;
-            esac
-            if [ "$elapsed" -ge "${AK_WAKE_ACCEPT_TIMEOUT:-8000}" ]; then
-                printf 'error: wake was submitted to hc target %s but no turn was observed within %sms (not confirmed accepted)\n' "$target" "${AK_WAKE_ACCEPT_TIMEOUT:-8000}" >&2
-                return 2
-            fi
-            sleep 0.5
-            elapsed=$((elapsed + 500))
-        done
-        ;;
-    *) backend_require ;;
-    esac
-}
-
-backend_pane_read() {
-    session=$1
-    pane=$2
-    lines=$3
-    case "$(backend_kind)" in
-    herdr) herdr pane read "$pane" --source recent --lines "$lines" --session "$session" ;;
-    hc) hc read --lines "$lines" "$pane" ;;
-    *) backend_require ;;
-    esac
-}
-
-backend_pane_send() {
-    session=$1
-    pane=$2
-    message=$3
-    case "$(backend_kind)" in
-    herdr)
-        herdr pane send-text "$pane" "$message" --session "$session" || return 1
-        backend_pane_submit "$session" "$pane" || return 1
-        ;;
-    hc) hc send "$pane" "$message" >/dev/null 2>&1 ;;
-    *) backend_require ;;
-    esac
-}
-
-# Press Enter in a pane, submitting whatever is sitting on its input line.
-backend_pane_submit() {
-    session=$1
-    pane=$2
-    case "$(backend_kind)" in
-    herdr) herdr pane send-keys "$pane" enter --session "$session" ;;
-    hc)
-        # hc send already submitted; pressing Enter again would submit an empty
-        # line. Callers check backend_send_includes_submit before nudging.
-        return 0
-        ;;
-    *) backend_require ;;
-    esac
-}
-
-# Whether a substring is visible in a pane's recent buffer. Newlines are
-# stripped first so text wrapped by the pane's renderer still matches.
-backend_pane_contains() {
-    session=$1
-    pane=$2
-    needle=$3
-    buffer=$(backend_pane_read "$session" "$pane" 200 2>/dev/null | tr -d '\r\n' || true)
-    [ -n "$buffer" ] && printf '%s' "$buffer" | grep -qF -- "$needle"
-}
-
-backend_agent_status() {
-    session=$1
-    pane=$2
-    case "$(backend_kind)" in
-    herdr)
-        [ -n "$pane" ] && [ -n "$session" ] && command -v herdr >/dev/null 2>&1 || {
-            printf 'unknown'
-            return 0
-        }
-        status=$(herdr agent get "$pane" --session "$session" 2>&1 | jq -r '.result.agent.agent_status // .error.code // empty' 2>/dev/null || true)
-        # A missing pane (empty/errored reply) is reported as unknown rather
-        # than an empty string, so callers can always match on a status.
-        [ -n "$status" ] || status=unknown
-        printf '%s\n' "$status"
-        ;;
-    hc)
-        [ -n "$pane" ] && command -v hc >/dev/null 2>&1 || {
-            printf 'unknown'
-            return 0
-        }
-        # hc's states are live|finished plus the program's own OSC 7501 report
-        # (idle/working/done/blocked/error; plain programs report none). ak's
-        # vocabulary keeps its own words and adds `exited` for a finished
-        # terminal, so callers match on one set of statuses per backend.
-        get_out=$(hc get "$pane" --json 2>&1) || {
-            case "$get_out" in
-            *not_found*) printf 'agent_not_found\n' ;;
-            *) printf 'unknown\n' ;;
-            esac
-            return 0
-        }
-        get_state=$(printf '%s' "$get_out" | jq -r '.state // empty' 2>/dev/null || true)
-        [ "$get_state" = finished ] && {
-            printf 'exited\n'
-            return 0
-        }
-        status=$(printf '%s' "$get_out" | jq -r '.status // empty' 2>/dev/null || true)
-        case "$status" in
-        idle | working | blocked | done | error) printf '%s\n' "$status" ;;
-        *) printf 'unknown\n' ;;
-        esac
-        ;;
-    *) printf 'unknown' ;;
-    esac
-}
-
-backend_tab_close() {
-    session=$1
-    tab=$2
-    case "$(backend_kind)" in
-    herdr) herdr tab close "$tab" --session "$session" >/dev/null 2>&1 ;;
-    hc)
-        command -v hc >/dev/null 2>&1 || return 1
-        hc kill "$tab" >/dev/null 2>&1 || true
-        hc label "$tab" crew= >/dev/null 2>&1 || true
-        hc rm "$tab" >/dev/null 2>&1 || true
-        i=0
-        while [ "$i" -lt 20 ]; do
-            hc get "$tab" >/dev/null 2>&1 || return 0
-            i=$((i + 1))
-            sleep 0.25
-        done
-        printf 'error: hc terminal %s still resolves after kill/rm\n' "$tab" >&2
-        return 1
-        ;;
-    *) backend_require ;;
-    esac
-}
-
-# --- roles ------------------------------------------------------------------
-
-role_marker_path() {
-    printf '%s/.agent-kit/role' "$(repo_root)"
-}
-
-role_field() {
-    marker=$1
-    field=$2
-    awk -F= -v f="$field" '$1==f {print substr($0, index($0,"=")+1); exit}' "$marker"
-}
-
-is_worker() {
-    marker=$(role_marker_path 2>/dev/null) || return 1
-    [ -f "$marker" ] && grep -q '^role=worker$' "$marker" 2>/dev/null
-}
-
-ak_role() {
-    if is_worker; then
-        printf 'worker\n'
-    else
-        printf 'primary\n'
-    fi
-}
-
-require_worker_marker() {
-    if ! is_worker; then
-        printf 'not a worker checkout: no worker role marker here.\n' >&2
-        printf 'run this from inside a crew worktree created by ak crew-spawn.\n' >&2
-        exit 1
-    fi
-    role_marker_path
-}
-
-ak_whoami() {
-    role=$(ak_role)
-    printf 'role: %s\n' "$role"
-    if [ "$role" = worker ]; then
-        marker=$(role_marker_path)
-        printf 'slug: %s\n' "$(role_field "$marker" slug)"
-        printf 'primary_repo: %s\n' "$(role_field "$marker" primary_repo)"
-        printf 'primary_session: %s\n' "$(role_field "$marker" primary_session)"
-        printf 'primary_target: %s\n' "$(role_field "$marker" primary_target)"
-    else
-        if primary_target >/dev/null 2>&1; then
-            printf 'primary_target: %s\n' "$(primary_target)"
-            printf 'primary_session: %s\n' "$(primary_session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")"
-            printf 'primary_backend: %s\n' "$(primary_backend 2>/dev/null || printf herdr)"
-            pendpoint=$(primary_endpoint 2>/dev/null || true)
-            [ -z "$pendpoint" ] || printf 'primary_endpoint: %s\n' "$pendpoint"
-        else
-            printf 'primary_target: (not registered; run ak primary-set)\n'
+        flags=
+        if [ "$state" = spawn-failed ]; then flags="spawn-failed"; fi
+        if [ "$undlv" -gt 0 ]; then flags="${flags:+$flags }undelivered"; fi
+        if [ "$unc" -gt 0 ]; then flags="${flags:+$flags }unconfirmed"; fi
+        if [ "$oldest" -gt 0 ] && [ "$secs" -ge "${AK_ACK_GRACE_SECS:-600}" ]; then
+            flags="${flags:+$flags }unacked"
         fi
-    fi
-    printf 'backend: %s\n' "$(backend_kind)"
-    printf 'phase: %s\n' "$(phase_current 2>/dev/null || printf '(unset)')"
-}
-
-# --- phase ------------------------------------------------------------------
-
-phase_path() {
-    printf '%s/phase' "$(agentkit_dir)"
-}
-
-phase_current() {
-    p=$(phase_path)
-    [ -f "$p" ] || return 1
-    awk -F= '$1=="phase" {print substr($0, index($0,"=")+1); exit}' "$p"
-}
-
-phase_valid() {
-    case "$1" in
-    research | planning | awaiting-approval | implementing | testing | done) return 0 ;;
-    *) return 1 ;;
-    esac
-}
-
-phase_show() {
-    if cur=$(phase_current 2>/dev/null); then
-        printf '%s\n' "$cur"
-    else
-        printf '(unset)\n'
-    fi
-}
-
-phase_set() {
-    [ "$#" -ge 1 ] || {
-        printf 'usage: ak phase set <phase>\n' >&2
-        printf 'phases: research planning awaiting-approval implementing testing done\n' >&2
-        exit 2
-    }
-    new=$1
-    if ! phase_valid "$new"; then
-        printf 'invalid phase: %s\n' "$new" >&2
-        printf 'phases: research planning awaiting-approval implementing testing done\n' >&2
-        exit 2
-    fi
-    ensure_runtime_ignored
-    mkdir -p "$(agentkit_dir)"
-    cat >"$(phase_path)" <<EOF
-phase=$new
-updated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-EOF
-    printf 'phase: %s\n' "$new"
-}
-
-ak_phase() {
-    sub=${1:-show}
-    case "$sub" in
-    show)
-        phase_show
-        ;;
-    set)
-        shift 2>/dev/null || true
-        phase_set "$@"
-        ;;
-    *)
-        # allow "ak phase implementing" shorthand for "ak phase set implementing"
-        phase_set "$sub"
-        ;;
-    esac
-}
-
-# --- primary/worker chatbox -------------------------------------------------
-
-chat_path() {
-    printf '%s/.agent-kit/crew/%s/chat.log' "$1" "$2"
-}
-
-chat_append() {
-    root=$1
-    slug=$2
-    who=$3
-    shift 3
-    msg=$*
-    log=$(chat_path "$root" "$slug")
-    mkdir -p "$(dirname "$log")" 2>/dev/null || return 0
-    msg=$(printf '%s' "$msg" | tr '\t\n\r' '  ')
-    printf '%s\t%s\t%s\n' "$who" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" >>"$log"
-}
-
-chat_render() {
-    log=$1
-    lines=${2:-200}
-    [ -f "$log" ] || {
-        printf 'no chat log: %s\n' "$log"
-        return 0
-    }
-    tail -n "$lines" "$log" | while IFS="$(printf '\t')" read -r who ts msg; do
-        printf '[%s] %s: %s\n' "$ts" "$who" "$msg"
+        printf '%-18s %-13s %-7s %-6s %-4s %-5s %s\n' \
+            "${cdir##*/}" "$state" "$unread" "$undlv" "$unc" "$age" "${flags:--}"
     done
 }
 
-ak_chat() {
-    if is_worker; then
-        marker=$(role_marker_path)
-        root=$(role_field "$marker" primary_repo)
-        slug=$(role_field "$marker" slug)
-        lines=${1:-200}
-        chat_render "$(chat_path "$root" "$slug")" "$lines"
-        return 0
-    fi
-    [ "$#" -ge 1 ] || {
-        printf 'usage (primary): ak chat <slug> [lines]\n' >&2
-        exit 2
-    }
-    slug=$(slugify "$1")
-    lines=${2:-200}
-    root=$(repo_root)
-    chat_render "$(chat_path "$root" "$slug")" "$lines"
-}
-
-# reply: worker -> primary, mid-task (no completion). Wakes the primary.
-read_worker_message() {
-    if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = "-" ]; }; then
-        cat
+cmd_read() {
+    [ $# -eq 1 ] || die "usage: ak read <name>"
+    root=$(ak_root)
+    cdir="$root/.ak/crew/$1"
+    [ -d "$cdir" ] || die "no such crew: $1"
+    printf '== report ==\n'
+    if [ -f "$cdir/report.md" ]; then cat "$cdir/report.md"; else printf '(no report yet)\n'; fi
+    printf '\n== unread inbox ==\n'
+    n=0
+    for f in "$cdir"/inbox/*.md; do
+        [ -f "$f" ] || continue
+        n=$((n + 1))
+        printf '%s\n' "--- ${f##*/} ---"
+        cat "$f"
+    done
+    [ "$n" -gt 0 ] || printf '(none)\n'
+    printf '\n== live status ==\n'
+    target=$(ak_field "$cdir/meta" target)
+    if [ -z "$target" ]; then
+        printf '(no target)\n'
     else
-        printf '%s' "$*"
+        ak_transport state "$target" || printf '(unavailable)\n'
     fi
+    printf '\n== log ==\n'
+    tail -n 3 "$cdir/log" 2>/dev/null || printf '(no events)\n'
 }
-
-ak_reply() {
-    case "${1:-}" in
-    -h | --help)
-        printf 'usage: ak reply [<message text...>|-]\nread stdin with no arguments or a single -; prefer a quoted heredoc for arbitrary text\n'
-        return 0
-        ;;
-    esac
-    if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "-" ]; }; then
-        msg=$(printf '%s' "$*")
-    else
-        msg=$(read_worker_message "$@")
-    fi
-    marker=$(require_worker_marker)
-    slug=$(role_field "$marker" slug)
-    proot=$(role_field "$marker" primary_repo)
-    psession=$(primary_field_at "$proot" session 2>/dev/null || role_field "$marker" primary_session)
-    ptarget=$(primary_field_at "$proot" target 2>/dev/null || role_field "$marker" primary_target)
-    pbackend=$(primary_field_at "$proot" backend 2>/dev/null || true)
-    [ -n "$pbackend" ] || pbackend=$(role_field "$marker" primary_backend 2>/dev/null || true)
-    [ -n "$pbackend" ] || pbackend=herdr
-    pendpoint=$(primary_field_at "$proot" endpoint 2>/dev/null || true)
-    inject=$(primary_field_at "$proot" inject 2>/dev/null || printf 1)
-    chat_append "$proot" "$slug" worker "$msg"
-    framed=$(frame_message "$slug" "$msg")
-    if [ -n "${AK_DEBUG_WAKE:-}" ]; then
-        mkdir -p "$(dirname "$AK_DEBUG_WAKE")"
-        printf '%s\n' "$framed" >>"$AK_DEBUG_WAKE"
-    fi
-    if [ "${AK_NO_WAKE:-0}" = 1 ]; then
-        printf 'replied (logged to chat); wake disabled via AK_NO_WAKE\n'
-    elif [ "${inject:-1}" != 1 ]; then
-        printf 'replied (logged to chat); primary wake disabled in registration\n'
-    elif [ -z "$ptarget" ] && [ -f "$proot/.agent-kit/primary" ]; then
-        # A registration file with no target cannot wake anyone: record the
-        # miss instead of exiting green with an unread reply.
-        mark_wake_undelivered "$proot" "$slug"
-        printf 'error: primary registration has no target; the reply was logged for %s but not delivered\n' "$slug" >&2
-        exit 1
-    elif [ -n "$ptarget" ]; then
-        if primary_wake "$pbackend" "$psession" "$ptarget" "$framed" "$pendpoint"; then
-            printf 'replied to primary and sent wake: %s\n' "$slug"
-        else
-            rc=$?
-            mark_wake_undelivered "$proot" "$slug"
-            printf 'error: reply was logged for %s but the primary wake was NOT delivered (exit %s); see above\n' "$slug" "$rc" >&2
-            exit "$rc"
-        fi
-    else
-        printf 'replied (logged to chat); no primary target recorded to wake\n'
-    fi
-}
-
-# done: worker completion. Writes the report against the primary repo and wakes
-# the primary. Runnable from the worker's own worktree.
-ak_done() {
-    case "${1:-}" in
-    -h | --help)
-        printf 'usage: ak done [<message text...>|-]\nread stdin with no arguments or a single -; prefer a quoted heredoc for arbitrary text\n'
-        return 0
-        ;;
-    esac
-    if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "-" ]; }; then
-        msg=$(printf '%s' "$*")
-    else
-        msg=$(read_worker_message "$@")
-    fi
-    marker=$(require_worker_marker)
-    slug=$(role_field "$marker" slug)
-    proot=$(role_field "$marker" primary_repo)
-    [ -n "$proot" ] && [ -d "$proot" ] || {
-        printf 'recorded primary_repo is missing: %s\n' "$proot" >&2
-        exit 1
-    }
-    chat_append "$proot" "$slug" worker "$msg"
-    crew_report_core "$proot" "$slug" "$msg"
-}
-
-# --- root-scoped primary lookup (works from any checkout) --------------------
-
-primary_field_at() {
-    root=$1
-    field=$2
-    p="$root/.agent-kit/primary"
-    [ -f "$p" ] || return 1
-    awk -F= -v f="$field" '$1==f {print substr($0, index($0,"=")+1); exit}' "$p"
-}
-
-# crew_report_core: shared report + wake path, parameterized by the PRIMARY
-# repo root so it works whether called by the primary (repo_root) or by a
-# worker via `ak done` (primary_repo from the worker role marker).
-crew_report_core() {
-    root=$1
-    slug=$2
-    shift 2
-    message=$*
-    crewdir="$root/.agent-kit/crew/$slug"
-    meta="$crewdir/meta"
-    [ -f "$meta" ] || {
-        printf 'unknown crew: %s\n' "$slug" >&2
-        exit 1
-    }
-    # Authoritative state machine: a report requires the crew to be running
-    # (or already reported). Finished/failed crews cannot be re-reported.
-    state=$(crew_state_get "$root" "$slug")
-    case "$state" in
-    done)
-        printf 'error: crew %s is already finished; report rejected\n' "$slug" >&2
-        exit 1
-        ;;
-    failed)
-        printf 'error: crew %s is in failed state; re-brief or abandon before reporting\n' "$slug" >&2
-        exit 1
-        ;;
-    spawning)
-        crew_state_transition "$root" "$slug" running || exit 1
-        ;;
-    esac
-    report="$crewdir/report.md"
-    report_id=$(rand_hex)
-    reported_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    mkdir -p "$crewdir"
-    {
-        printf '<!-- schema=ak-report.v1 -->\n'
-        printf '<!-- id=%s -->\n\n' "$report_id"
-        printf '# Crew report: %s\n\n' "$slug"
-        printf '## Outcome\n\n%s\n\n' "$message"
-        printf '## Files changed\n\n- see worktree\n\n'
-        printf '## Checks\n\n- pending or included above\n\n'
-        printf '## Cost\n\n- see cost.tsv or included above\n\n'
-        printf '## Notes\n\n- reported_at: %s\n' "$reported_at"
-    } >"$report"
-    # Terminal transition to reported (idempotent for repeated reports).
-    crew_state_transition "$root" "$slug" reported || exit 1
-    inbox="$root/.agent-kit/inbox"
-    mkdir -p "$inbox"
-    printf '# Crew update: %s\n\n- id: %s\n- reported_at: %s\n- report: %s\n\n%s\n' "$slug" "$report_id" "$reported_at" "$report" "$message" >"$inbox/${reported_at}-${report_id}-$slug.md"
-    # Resolve any pending reply correlated to this report (the worker echoes the
-    # corr token from the steered message back in the done/report summary).
-    corr=$(printf '%s\n' "$message" | sed -n 's/.*corr=\([0-9a-fA-F][0-9a-fA-F]*\).*/\1/p' | head -n 1)
-    if [ -n "$corr" ]; then
-        pending_resolve "$root" "$slug" "$corr" "$report_id"
-    fi
-    # Resolve the current primary registration at report time, rather than
-    # the worker's spawn-time target snapshot. Primary panes can be recreated
-    # or renumbered while a crew is running.
-    session=$(primary_field_at "$root" session 2>/dev/null || printf '%s' "${AK_HERDR_SESSION:-default}")
-    inject=$(primary_field_at "$root" inject 2>/dev/null || printf 1)
-    target=$(primary_field_at "$root" target 2>/dev/null || true)
-    pbackend=$(primary_field_at "$root" backend 2>/dev/null || printf herdr)
-    pendpoint=$(primary_field_at "$root" endpoint 2>/dev/null || true)
-    framed=$(frame_message "$slug" "$message")
-    if [ -n "${AK_DEBUG_WAKE:-}" ]; then
-        mkdir -p "$(dirname "$AK_DEBUG_WAKE")"
-        printf '%s\n' "$framed" >>"$AK_DEBUG_WAKE"
-    fi
-    backend_notify "$session" "agent-kit crew update" "$framed"
-    wake_rc=0
-    if [ "${AK_NO_WAKE:-0}" != 1 ] && [ "${inject:-1}" = 1 ]; then
-        if [ -z "$target" ] && [ -f "$root/.agent-kit/primary" ]; then
-            # A registration file with no target cannot wake anyone: record the
-            # miss instead of exiting green with an unread report.
-            mark_wake_undelivered "$root" "$slug"
-            printf 'error: primary registration %s has no target; the report for crew %s was written but NOT delivered\n' "$root/.agent-kit/primary" "$slug" >&2
-            wake_rc=1
-        elif [ -n "$target" ]; then
-            if primary_wake "$pbackend" "$session" "$target" "$framed" "$pendpoint"; then
-                :
-            else
-                wake_rc=$?
-                mark_wake_undelivered "$root" "$slug"
-                printf 'error: report for crew %s was written but the primary wake was NOT delivered (exit %s); see above\n' "$slug" "$wake_rc" >&2
-            fi
-        fi
-    fi
-    printf 'crew reported: %s\n' "$slug"
-    printf 'report: %s\n' "$report"
-    [ "$wake_rc" = 0 ] || exit "$wake_rc"
-}
-
-cmd=${1:-}
-case "$cmd" in
-doctor)
-    shift
-    doctor "$@"
-    ;;
-init)
-    shift
-    init_dirs "$@"
-    ;;
-plan)
-    shift
-    new_plan "$@"
-    ;;
-lavish)
-    shift
-    open_lavish "$@"
-    ;;
-herdr-tab)
-    shift
-    herdr_tab "$@"
-    ;;
-role)
-    shift
-    ak_role "$@"
-    ;;
-whoami)
-    shift
-    ak_whoami "$@"
-    ;;
-phase)
-    shift
-    ak_phase "$@"
-    ;;
-reply)
-    shift
-    ak_reply "$@"
-    ;;
-done)
-    shift
-    ak_done "$@"
-    ;;
-chat)
-    shift
-    ak_chat "$@"
-    ;;
-primary-set)
-    shift
-    primary_set "$@"
-    ;;
-primary-show)
-    shift
-    primary_show "$@"
-    ;;
-crew-spawn)
-    shift
-    crew_spawn "$@"
-    ;;
-crew-status)
-    shift
-    crew_status "$@"
-    ;;
-crew-audit)
-    shift
-    crew_audit "$@"
-    ;;
-crew-report)
-    shift
-    crew_report "$@"
-    ;;
-crew-resume)
-    shift
-    crew_resume "$@"
-    ;;
-crew-cost)
-    shift
-    crew_cost "$@"
-    ;;
-crew-checkpoint)
-    shift
-    crew_checkpoint "$@"
-    ;;
-crew-cost-summary)
-    shift
-    crew_cost_summary "$@"
-    ;;
-crew-cost-prompt)
-    shift
-    crew_cost_prompt "$@"
-    ;;
-crew-peek)
-    shift
-    crew_peek "$@"
-    ;;
-crew-send)
-    shift
-    crew_send "$@"
-    ;;
-crew-sweep)
-    shift
-    crew_sweep "$@"
-    ;;
-ack)
-    shift
-    ak_ack "$@"
-    ;;
-crew-finish)
-    shift
-    crew_finish "$@"
-    ;;
-crew-fail)
-    shift
-    crew_fail "$@"
-    ;;
-docs)
-    shift
-    ak_docs "$@"
-    ;;
--h | --help | help | '') usage ;;
+# --- dispatch ---------------------------------------------------------------
+[ $# -gt 0 ] || { usage; exit 0; }
+cmd=$1
+shift
+case $cmd in
+primary) cmd_primary "$@" ;;
+spawn) cmd_spawn "$@" ;;
+send) cmd_send "$@" ;;
+done) cmd_done "$@" ;;
+ls) cmd_ls "$@" ;;
+read) cmd_read "$@" ;;
+help | -h | --help) usage ;;
 *)
-    printf 'unknown command: %s\n\n' "$cmd" >&2
+    printf 'ak: unknown command: %s\n\n' "$cmd" >&2
     usage >&2
-    exit 2
+    exit 1
     ;;
 esac

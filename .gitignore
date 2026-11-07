@@ -3,3 +3,5 @@
 extensions/pi/mcp-bridge/node_modules/
 .pi/
 .DS_Store
+.ak/
+.ak-crew

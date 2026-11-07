@@ -6,9 +6,10 @@ This is intentionally a **small Firstmate-inspired workflow**. It keeps the part
 
 - one primary agent you chat with that self-detects its role (primary vs worker)
 - a primary that coordinates multiple crews (workers) in isolated VCS workspaces (`jj workspace` for jj repos, git worktrees for git repos)
-- a primary/worker message chatbox: workers wake the primary when done
-- a backend-dev loop: research -> plan -> approve -> implement -> test -> notify, with phases
-- Herdr-visible task tabs (behind a backend seam so other backends can be added later)
+- push-only crew messaging: durable inbox/report files plus a wake that is verified
+  before it is typed and confirmed after it lands (no daemon, no polling)
+- one swappable terminal driver behind a single function, so crews stay visible
+- a backend-dev loop: research -> plan -> approve -> implement -> test -> notify
 - Lavish-powered interactive planning for architectural/big changes
 - explicit safety boundaries instead of hidden autonomy
 
@@ -20,17 +21,9 @@ This is intentionally a **small Firstmate-inspired workflow**. It keeps the part
 - `pi.md` - Pi entrypoint
 - `opencode.md` - opencode entrypoint
 - `extensions/pi/ak-context-file-imports.ts` - Pi extension that expands `@*.md` imports from loaded context files into the system prompt
-- `ak` - small helper for setup, plans, Lavish, Herdr tabs, and crew lifecycle
-- `docs/deterministic-workflow.md` - workflow contract
-- `docs/roles-model.md` - primary/worker role detection, worker marker, and chatbox
-- `docs/dev-workflow.md` - backend-dev loop (research → plan → approve → implement → test → notify) and phases
-- `docs/herdr-workflow.md` - Herdr usage notes
+- `bin/ak` - the crew tool: one primary, N mates, push only (500 lines of sh)
+- `docs/ak.md` - the ak model, its six commands, its two push proofs, and the transport swap
 - `docs/onboarding.md` - setup on this machine, other machines, and per repo
-- `docs/primary-agent-model.md` - firstmate-style primary delegation behavior
-- `docs/supervision-model.md` - crew supervision commands and loop
-- `docs/reporting-model.md` - push reporting from crews to the primary
-- `docs/safety-model.md` - cleanup and isolation rules
-- `docs/research-notes.md` - notes from Firstmate and Lavish research
 - `extensions/pi/ak-phase-status.ts` - Pi extension that renders the current role/phase in the primary session
 - `.agents/skills/lavish/` - local Lavish skill prompt
 
@@ -65,46 +58,36 @@ Short version:
 git clone <your-agent-kit-repo-url> ~/agent-kit
 cd ~/agent-kit
 ./install.sh
-ak doctor
-```
-
-In a work repo:
-
-```sh
-ak init
-ak primary-set
 ```
 
 ## Daily workflow
 
-Primary side:
+`ak` is push-only: one primary agent, mates in isolated worktrees, files under
+`.ak/` as the record, and a push as the doorbell. There is no daemon, no watcher
+and no polling loop. Read `docs/ak.md` for the model and the two proofs that
+make a push safe.
+
+Primary side, in a work repo:
 
 ```sh
-ak doctor
-ak init
-ak role                 # -> primary (default when unset)
-ak primary-set
-ak phase set research
-ak plan "fix flaky login test"
-ak phase set implementing
-ak crew-spawn fix-login "stabilize the flaky login test"
-ak chat fix-login       # read the primary/worker transcript
-ak crew-audit
-ak crew-finish fix-login
-ak phase set done
+ak primary <target>                  # bind the wake target
+ak spawn fix-login brief.md          # worktree + agent + brief delivered
+ak send fix-login "also cover the retry path"
+ak ls                                # state, unread, undelivered, unconfirmed
+ak read fix-login                    # report + unread inbox + live status
 ```
 
-Worker side (inside the crew worktree the primary spawned):
+Mate side, inside the worktree `ak spawn` created:
 
 ```sh
-ak role                 # -> worker
-ak reply <<'AK_MESSAGE'  # ask mid-task, wakes primary
-which config toggles the login timeout?
-AK_MESSAGE
-ak done <<'AK_MESSAGE'   # report + wake primary
+# handle the message in .ak/crew/<name>/inbox/NNN.md, then ack it:
+mv .ak/crew/fix-login/inbox/003.md .ak/crew/fix-login/inbox/handled/
+ak done <<'AK_MESSAGE'               # report + wake the primary
 fixed the flaky wait, added a regression test, suite green
 AK_MESSAGE
 ```
+
+A mate never polls: it does a turn, stops, and is woken by the next push.
 
 For interactive planning:
 
