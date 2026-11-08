@@ -11,7 +11,7 @@
 
 ## Which side of ak you are on
 
-`ak` is a push-based crew tool: one primary agent, N mates, files under `.ak/` as the record, and a push as the doorbell. `docs/ak.md` in the ak checkout is the reference for the model, the six commands and the two proofs that make a push safe; this file is the operating manual.
+`ak` is a push-based crew tool: one primary agent, N mates, files under `.ak/` as the record, and a push as the doorbell. `docs/ak.md` in the ak checkout is the reference for the model, the seven commands and the two proofs that make a push safe; this file is the operating manual.
 
 - **A crew** is an agent `ak spawn` started in its own worktree. It knows it is a crew from the `.ak-crew` marker at its worktree root (or `AK_CREW`). Its brief is `.ak/crew/<name>/brief.md`.
 - **The primary** is simply "not in a crew": the agent the user talks to. It binds where its reports go with `ak primary <target>` once per repo, and it spawns mates.

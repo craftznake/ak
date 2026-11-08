@@ -312,6 +312,29 @@ export default function statusUI(pi: ExtensionAPI) {
                         const line2 = `${theme.fg("text", provider)}${sep}${parts.join(sep)}`;
                         lines.push(truncateToWidth(line2, width));
                     }
+
+                    // A custom footer replaces pi's built-in footer component, and the
+                    // built-in footer is the only thing that draws ctx.ui.setStatus()
+                    // entries (footer-data-provider.d.ts: getExtensionStatuses()). So
+                    // passing the factory here silently drops every status segment
+                    // ("ak @imports on", the delegation-gate counter, ...) unless we
+                    // render them ourselves.
+                    //
+                    // Mirrors pi's built-in footer (FooterComponent.render, which calls
+                    // its local sanitizeStatusText): sorted by key, whitespace collapsed,
+                    // joined with a single space because status entries are independent
+                    // texts rather than breadcrumb parts like the lines above, and the raw
+                    // line is truncated before styling so a narrow footer cannot cut an
+                    // escape sequence.
+                    const statuses = footerData.getExtensionStatuses();
+                    if (statuses.size > 0) {
+                        const statusLine = Array.from(statuses.entries())
+                            .sort(([a], [b]) => a.localeCompare(b))
+                            .map(([, text]) => text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim())
+                            .join(" ");
+                        lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
+                    }
+
                     return lines;
                 },
             };

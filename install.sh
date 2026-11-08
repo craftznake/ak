@@ -106,20 +106,12 @@ install_symlink "$repo_dir/extensions/pi/ak-context-file-imports.ts" "$HOME/.pi/
 install_symlink "$repo_dir/extensions/pi/delegation-guard.ts" "$HOME/.pi/agent/extensions/delegation-guard.ts"
 remove_stale_symlink "$HOME/.pi/agent/extensions/ak-phase-status.ts"
 remove_stale_symlink "$HOME/.pi/agent/extensions/crew-status.ts"
+remove_stale_symlink "$HOME/.pi/agent/extensions/mcp-bridge"
 install_symlink "$repo_dir/extensions/pi/agent-kit-bootstrap.ts" "$HOME/.pi/agent/extensions/agent-kit-bootstrap.ts"
-install_symlink "$repo_dir/extensions/pi/mcp-bridge" "$HOME/.pi/agent/extensions/mcp-bridge"
+install_symlink "$repo_dir/extensions/pi/message-timestamps.ts" "$HOME/.pi/agent/extensions/message-timestamps.ts"
+install_symlink "$repo_dir/extensions/pi/ak-crews.ts" "$HOME/.pi/agent/extensions/ak-crews.ts"
+install_symlink "$repo_dir/extensions/pi/btw.ts" "$HOME/.pi/agent/extensions/btw.ts"
 install_symlink "$repo_dir/extensions/pi/ui.ts" "$HOME/.pi/agent/extensions/ui.ts"
-
-if command -v npm >/dev/null 2>&1; then
-    if [ -f "$repo_dir/extensions/pi/mcp-bridge/package.json" ] && [ ! -d "$repo_dir/extensions/pi/mcp-bridge/node_modules" ]; then
-        printf 'Installing mcp-bridge extension dependencies...\n'
-        (cd "$repo_dir/extensions/pi/mcp-bridge" && npm install --no-audit --no-fund --silent) &&
-            printf 'Installed mcp-bridge extension dependencies.\n' ||
-            printf 'Failed to install mcp-bridge extension dependencies. Run: (cd %s/extensions/pi/mcp-bridge && npm install)\n' "$repo_dir"
-    fi
-else
-    printf 'npm not found on PATH; run manually: (cd %s/extensions/pi/mcp-bridge && npm install)\n' "$repo_dir"
-fi
 
 install_symlink "$repo_dir/bin/ak" "$local_bin/ak"
 ensure_path_in_shell "$local_bin"

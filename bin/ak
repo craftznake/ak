@@ -11,8 +11,10 @@ ak - push-based crew tool
   ak spawn <name> <brief-file>  new worktree + agent, then deliver the brief
   ak send <name> <text...>      durable inbox message, then push it
   ak done [<text...>]           write report.md, then push it to the primary
-  ak ls                         crew dashboard
+  ak ls [--probe]               crew dashboard; --probe also proves the primary
   ak read <name>                report + unread inbox + live status
+  ak prune <name>... [--force] [--dry-run]
+                                delete a crew's workspace and record
 
 Ack a message by moving it out of the inbox - that move is the acknowledgement:
   mv .ak/crew/<name>/inbox/003.md .ak/crew/<name>/inbox/handled/
@@ -78,6 +80,7 @@ ak_valid_name() { case $1 in '' | *[!a-z0-9-]*) return 1 ;; esac; }
 #   state <t>  0 = live agent, stdout = its state line
 #   send <t> <text>  0 = the text and its submit were taken
 #   spawn <name> <cwd> <argv...>  prints the new target address
+#   close <t>  0 = the pane the target lives in was closed
 ak_transport() {
     verb=$1
     drv=${AK_TRANSPORT:-hc}
@@ -92,6 +95,13 @@ ak_transport() {
         printf '%s\n' "$st"
         ;;
     hc:send) hc send "$1" "$2" >/dev/null 2>&1 ;; # pastes and submits in one call
+    hc:close)
+        # hc has no block close: `kill` ends the terminal's program and `rm`
+        # drops the finished terminal. An already-dead pane fails the kill, and
+        # that is the answer the caller wants - nothing was closed.
+        hc kill "$1" >/dev/null 2>&1 || return 1
+        hc rm "$1" >/dev/null 2>&1 || true
+        ;;
     hc:spawn)
         name=$1 cwd=$2
         shift 2
@@ -144,6 +154,14 @@ ak_transport() {
                 r send-key -b "$r_tgt" enter >/dev/null 2>&1
             fi
             ;;
+        close)
+            rs "$1"
+            if [ -n "$r_sess" ]; then
+                r block close -s "$r_sess" "$r_tgt" >/dev/null 2>&1 || return 1
+            else
+                r block close "$r_tgt" >/dev/null 2>&1 || return 1
+            fi
+            ;;
         spawn)
             name=$1 cwd=$2
             shift 2
@@ -165,6 +183,7 @@ ak_transport() {
     none:state) printf 'no-transport\n' ;;
     none:send) return 1 ;;
     none:spawn) printf 'AK_TRANSPORT=none cannot start an agent\n' >&2; return 1 ;;
+    none:close) return 1 ;; # no pane was ever opened
     *) printf 'unknown AK_TRANSPORT or verb: %s %s\n' "$drv" "$verb" >&2; return 1 ;;
     esac
 }
@@ -228,6 +247,18 @@ cmd_primary() {
         target=$(ak_primary_target) || die "no primary bound; run: ak primary <target>"
         [ -n "$target" ] || die "no primary bound; run: ak primary <target>"
         printf '%s\n' "$target"
+        # The binding's only job is to make a report reachable, so say whether it
+        # still is right now. Read-only: nothing here writes the record.
+        state=$(ak_transport state "$target" 2>/dev/null) || state=
+        case $state in
+        '')
+            printf 'ak: error: primary target is not a proven live agent: %s (transport: %s)\n' \
+                "$target" "${AK_TRANSPORT:-hc}" >&2
+            exit 1
+            ;;
+        no-transport) printf 'no transport; nothing to prove\n' ;;
+        *) printf 'proven live: %s\n' "$state" ;;
+        esac
         return 0
     fi
     target=$1
@@ -238,6 +269,11 @@ cmd_primary() {
             die "refusing to bind a crew target as the primary: $target"
         fi
     done
+    # Prove the target before recording it, with the same probe the push path
+    # uses. An unprovable bind drops every future report, and until a crew is
+    # silently lost it is indistinguishable from a working one.
+    ak_transport state "$target" >/dev/null 2>&1 ||
+        die "cannot prove primary target: $target is not a proven live agent (transport: ${AK_TRANSPORT:-hc}); .ak/primary unchanged"
     mkdir -p "$root/.ak"
     printf '%s\n' "$target" >"$root/.ak/primary.$$" && mv "$root/.ak/primary.$$" "$root/.ak/primary"
     # The transport is part of the binding, not of the shell that set it: a crew
@@ -294,8 +330,10 @@ EOF
 
     agent=${AK_AGENT:-pi}
     shell=${SHELL:-/bin/sh}
-    printf 'name=%s\nworktree=%s\ntarget=\nstate=starting\nstarted_at=%s\nagent=%s\n' \
-        "$name" "$wt" "$(ak_now)" "$agent" >"$cdir/meta"
+    # parent= is the spawning agent's session id, so a primary can scope the view
+    # to its own crews. Empty (never invented) when a human runs ak spawn.
+    printf 'name=%s\nworktree=%s\ntarget=\nstate=starting\nstarted_at=%s\nagent=%s\nparent=%s\n' \
+        "$name" "$wt" "$(ak_now)" "$agent" "${PI_SESSION_ID:-}" >"$cdir/meta"
     ak_log "$cdir" spawn "worktree=$wt agent=$agent"
 
     # A login+interactive shell is load-bearing, not decoration: the agent
@@ -443,6 +481,22 @@ cmd_done() {
 
 cmd_ls() {
     base="$(ak_root)/.ak/crew"
+    # `ak ls` is what you run when the transport is dead, hanging or half set up,
+    # so it reads files only (docs/ak.md). `--probe` is the explicit opt-in that
+    # adds the one transport call able to prove (or disprove) the bound primary.
+    probe=
+    case ${1:-} in
+    '') ;;
+    --probe) probe=1 ;;
+    *) die "usage: ak ls [--probe]" ;;
+    esac
+    if [ -n "$probe" ]; then
+        target=$(ak_primary_target || true)
+        if [ -n "$target" ] && ! ak_transport state "$target" >/dev/null 2>&1; then
+            printf 'primary-stale %s cannot be proven live (transport: %s)\n' \
+                "$target" "${AK_TRANSPORT:-hc}"
+        fi
+    fi
     if [ ! -d "$base" ]; then printf 'no crews\n'; return 0; fi
     printf '%-18s %-13s %-7s %-6s %-4s %-5s %s\n' CREW STATE UNREAD UNDLV UNC AGE FLAGS
     for cdir in "$base"/*/; do
@@ -511,6 +565,168 @@ cmd_read() {
     printf '\n== log ==\n'
     tail -n 3 "$cdir/log" 2>/dev/null || printf '(no events)\n'
 }
+# --- prune ------------------------------------------------------------------
+# Prune is the only verb that deletes, so it is the only verb with gates. A crew
+# that is running and proven live, a worktree holding unlanded changes, or mail
+# not yet acked refuses by default; --force skips exactly those three, and never
+# the path check below.
+
+# ak_prune_worktree <root> <name> <cdir> - the crew's worktree, canonical only.
+# A meta that points anywhere but .ak/worktrees/<name> is corrupt state, and a
+# prune that acted on it would delete somebody else's directory.
+ak_prune_worktree() {
+    wt=$(ak_field "$3/meta" worktree)
+    [ -n "$wt" ] || wt="$1/.ak/worktrees/$2"
+    [ "$wt" = "$1/.ak/worktrees/$2" ] || return 1
+    printf '%s\n' "$wt"
+}
+
+# ak_transport_of <cdir> <verb> [args] - the crew's own transport, not this
+# shell's: its pane lives wherever it was spawned.
+ak_transport_of() {
+    _cdir=$1
+    shift
+    drv=$(ak_field "$_cdir/meta" transport)
+    if [ -n "$drv" ]; then AK_TRANSPORT=$drv; fi
+    ak_transport "$@"
+}
+
+# ak_prune_gate <root> <cdir> <worktree> - the first gate that refuses, or
+# nothing. Every gate is a fact about the crew's own files or an agent's own
+# status record; none of them guesses.
+ak_prune_gate() {
+    cdir=$2 wt=$3
+    if [ "$(ak_field "$cdir/meta" state)" = running ]; then
+        target=$(ak_field "$cdir/meta" target)
+        if [ -n "$target" ] && ak_transport_of "$cdir" state "$target" >/dev/null 2>&1; then
+            printf 'state is running and its target %s is a live agent (ak done it, or close that pane first)' \
+                "$target"
+            return 0
+        fi
+    fi
+    if [ -d "$wt" ]; then
+        if [ -d "$1/.jj" ] && command -v jj >/dev/null 2>&1; then
+            out=$(jj -R "$wt" diff --summary 2>/dev/null) || out=
+        else
+            out=$(git -C "$wt" status --porcelain 2>/dev/null) || out=
+        fi
+        if [ -n "$out" ]; then
+            printf 'its worktree %s holds uncommitted changes (land or discard them first)' "$wt"
+            return 0
+        fi
+    fi
+    n=0
+    for f in "$cdir"/inbox/*.md; do
+        [ -f "$f" ] || continue
+        n=$((n + 1))
+    done
+    if [ "$n" -gt 0 ]; then
+        printf 'its inbox holds %s message(s) not yet moved to inbox/handled/' "$n"
+        return 0
+    fi
+    return 1
+}
+
+cmd_prune() {
+    force=0 dry=0 names=
+    for arg in "$@"; do
+        case $arg in
+        --force) force=1 ;;
+        --dry-run) dry=1 ;;
+        -*) die "usage: ak prune <name>... [--force] [--dry-run]" ;;
+        *) names="$names $arg" ;;
+        esac
+    done
+    [ -n "$names" ] || die "usage: ak prune <name>... [--force] [--dry-run]"
+    root=$(ak_root)
+
+    # Every name is validated before anything is touched, so `ak prune good
+    # typo` cannot half-succeed.
+    for name in $names; do
+        ak_valid_name "$name" || {
+            printf 'ak: error: bad crew name: %s (a-z 0-9 - only)\n' "$name" >&2
+            exit 1
+        }
+        cdir="$root/.ak/crew/$name"
+        [ -d "$cdir" ] || {
+            printf 'ak: error: no such crew: %s\n' "$name" >&2
+            exit 1
+        }
+        ak_prune_worktree "$root" "$name" "$cdir" >/dev/null || {
+            printf 'ak: error: refusing to prune %s: its recorded worktree is not %s/.ak/worktrees/%s\n' \
+                "$name" "$root" "$name" >&2
+            exit 1
+        }
+    done
+
+    # Gate pass first, action pass second: a refusal anywhere in the command
+    # leaves every crew as it was.
+    skipped=
+    if [ "$force" -eq 0 ]; then
+        for name in $names; do
+            cdir="$root/.ak/crew/$name"
+            wt=$(ak_prune_worktree "$root" "$name" "$cdir") || wt=
+            [ -n "$wt" ] || {
+                printf 'ak: error: refusing to prune %s: its recorded worktree is not %s/.ak/worktrees/%s\n' \
+                    "$name" "$root" "$name" >&2
+                exit 1
+            }
+            reason=$(ak_prune_gate "$root" "$cdir" "$wt") || reason=
+            [ -n "$reason" ] || continue
+            if [ "$dry" -eq 1 ]; then
+                printf 'would refuse %s: %s\n' "$name" "$reason"
+                skipped="$skipped $name"
+            else
+                printf 'ak: error: refusing to prune %s: %s; rerun with --force to override\n' \
+                    "$name" "$reason" >&2
+                exit 1
+            fi
+        done
+    fi
+
+    for name in $names; do
+        case " $skipped " in *" $name "*) continue ;; esac
+        cdir="$root/.ak/crew/$name"
+        wt=$(ak_prune_worktree "$root" "$name" "$cdir") || wt=
+        [ -n "$wt" ] || continue
+        target=$(ak_field "$cdir/meta" target)
+        if [ "$dry" -eq 1 ]; then
+            if [ -n "$target" ]; then pane="close pane $target"; else pane="no pane to close"; fi
+            printf 'would prune %s: %s, forget its workspace, remove worktree %s, remove record %s\n' \
+                "$name" "$pane" "$wt" "$cdir"
+            continue
+        fi
+        had_wt=0
+        if [ -e "$wt" ]; then had_wt=1; fi
+        # Closing a pane is best-effort by design: a dead pane is a closed pane,
+        # and the transport must never be the reason a prune fails.
+        steps=
+        if [ -n "$target" ] && ak_transport_of "$cdir" close "$target" >/dev/null 2>&1; then
+            steps="${steps:+$steps, }pane closed"
+        fi
+        # Forget the workspace, then the directory it lived in. Both tolerate
+        # "already gone", so a half-pruned crew can be pruned again.
+        if [ -d "$root/.jj" ] && command -v jj >/dev/null 2>&1; then
+            if jj -R "$root" workspace forget "$name" >/dev/null 2>&1; then
+                steps="${steps:+$steps, }workspace forgotten"
+            fi
+        else
+            if [ -d "$wt" ] && git -C "$root" worktree remove --force "$wt" >/dev/null 2>&1; then
+                steps="${steps:+$steps, }workspace forgotten"
+            fi
+        fi
+        if [ "$had_wt" -eq 1 ] && [ ! -e "$wt" ]; then
+            steps="${steps:+$steps, }worktree removed"
+        elif [ "$had_wt" -eq 1 ] && rm -rf "$wt" 2>/dev/null && [ ! -e "$wt" ]; then
+            steps="${steps:+$steps, }worktree removed"
+        fi
+        # The record goes last, so a partial failure leaves a crew to retry.
+        if rm -rf "$cdir" 2>/dev/null && [ ! -e "$cdir" ]; then
+            steps="${steps:+$steps, }record removed"
+        fi
+        printf 'pruned %s: %s\n' "$name" "${steps:-nothing to do}"
+    done
+}
 # --- dispatch ---------------------------------------------------------------
 [ $# -gt 0 ] || { usage; exit 0; }
 cmd=$1
@@ -539,6 +755,7 @@ send) cmd_send "$@" ;;
 done) cmd_done "$@" ;;
 ls) cmd_ls "$@" ;;
 read) cmd_read "$@" ;;
+prune) cmd_prune "$@" ;;
 help | -h | --help) usage ;;
 *)
     printf 'ak: unknown command: %s\n\n' "$cmd" >&2

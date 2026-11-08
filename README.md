@@ -17,7 +17,7 @@ This is intentionally a **small Firstmate-inspired workflow**. It keeps the part
 - `AGENTS.md` - repo entrypoint that imports `shared.md`
 - `claude.md`, `pi.md`, `opencode.md` - per-harness entrypoints that import `shared.md`
 - `bin/ak` - the crew tool: one primary, N mates, push only (about 550 lines of sh)
-- `docs/ak.md` - the ak model, its six commands, its two push proofs, and the transport swap
+- `docs/ak.md` - the ak model, its seven commands, its two push proofs, and the transport swap
 - `docs/onboarding.md` - setup on this machine, other machines, and per repo
 - `tests/test-ak.sh` - hermetic tests for `bin/ak` with a fake terminal driver
 - `extensions/pi/` - Pi extensions: context-file imports, the delegation gate, session bootstrap, and UI helpers
