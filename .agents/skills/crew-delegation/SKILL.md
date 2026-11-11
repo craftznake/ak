@@ -1,29 +1,30 @@
 ---
 name: crew-delegation
-description: Use when the user asks for multi-step, parallelizable, investigative, or risky software work. Helps the primary agent delegate to crews that work in isolated worktrees through ak.
+description: Use when the primary agent has decided a task is too massive to do in one pass or needs several tracks running at once, and wants to delegate to crews working in isolated worktrees through ak. Most work should be done directly; check this skill before spawning, not instead of working.
 argument-hint: <user request to delegate>
 ---
 
 # Crew delegation
 
-Act as the primary agent. The user should talk to one agent; you decide whether to delegate. `docs/ak.md` owns the tool, its six commands and its push proofs; this skill owns the delegation procedure.
+Act as the primary agent. The user should talk to one agent; you decide whether to delegate. `docs/ak.md` owns the tool, its six commands and its push proofs; this skill owns the escalation procedure.
 
 ## When to delegate
 
-Delegate by default. Spawn a crew for any work that is parallelizable, investigative, risky, long-running, separable into tracks, or benefits from an isolated worktree and a focused worker.
+Do the work yourself by default. Spawn a crew only when the work is genuinely massive (bigger than you can hold in one pass) or needs several tracks running at the same time: parallel independent investigations, independent large changes, a long-running build/test loop you want to keep working past, or a risky change that deserves its own worktree.
 
-Do not spawn only for truly tiny direct answers, immediate clarification, or trivial low-risk edits where delegation overhead would exceed the work.
+Do not spawn for normal single-threaded work - a bug fix, a small feature, a refactor, docs, a test fix, or a short investigation. Delegation costs a worktree, a brief, a wake, a round trip and a review; it has to buy more than it costs.
 
 ## Common rationalizations
 
-These thoughts mean STOP - you are rationalizing:
+These thoughts mean STOP - you are about to over-delegate:
 
 | Excuse | Reality |
 |--------|---------|
-| "This is a simple investigation" | Simple things become complex. Spawn a crew. |
-| "I can just grep this myself" | That is delegatable research. Spawn a crew. |
-| "Delegation overhead exceeds the work" | The overhead is one command and a brief. Context pollution risk is higher. |
-| "I will just do this one thing first" | That is how scope creep starts. Delegate now. |
+| "This is big, better spawn a crew" | Big but single-threaded work is yours. Break it into steps, not agents. |
+| "A crew can investigate while I do other things" | Only if you actually have a second independent track. Otherwise you idle and still review the patch. |
+| "Delegation keeps my context clean" | It also keeps the work away from you; you still own full review of the diff. |
+| "A second pair of eyes is always better" | Review is a step, not a crew. Only spawn for review when the review itself is large and independent. |
+| "I will just spawn it to be safe" | Spawning is not free: brief, wake proof, round trip, worktree cleanup. Do it yourself. |
 
 ## Choose the worker
 
@@ -133,4 +134,4 @@ A report whose work cannot be located or reviewed is not a handback.
 
 ## Reporting style
 
-Tell the user what you delegated and why, then stay concise. Surface outcomes, blockers, decisions and risk. Do not expose routine terminal mechanics unless they matter.
+Tell the user what you did, and why you split anything out. Stay concise. Surface outcomes, blockers, decisions and risk. Do not expose routine terminal mechanics unless they matter.

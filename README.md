@@ -4,7 +4,7 @@ Personal, portable agent instructions and a small push-based crew tool for Claud
 
 This is intentionally a **small Firstmate-inspired workflow**. It keeps the parts that fit a deterministic software-engineering setup:
 
-- one primary agent you talk to, with crews (mates) spawned into isolated VCS workspaces (`jj workspace` for jj repos, git worktrees for git repos)
+- one primary agent that does the work itself, escalating to crews (mates) in isolated VCS workspaces (`jj workspace` for jj repos, git worktrees for git repos) only when a task is massive or has to run in parallel
 - push-only crew messaging: durable brief/inbox/report files, with a wake that is verified before it is typed and confirmed after it lands (no daemon, no polling)
 - one swappable terminal driver behind a single function, so crews stay reachable and visible
 - a development loop: research -> plan -> approve -> implement -> test -> notify
@@ -20,7 +20,7 @@ This is intentionally a **small Firstmate-inspired workflow**. It keeps the part
 - `docs/ak.md` - the ak model, its seven commands, its two push proofs, and the transport swap
 - `docs/onboarding.md` - setup on this machine, other machines, and per repo
 - `tests/test-ak.sh` - hermetic tests for `bin/ak` with a fake terminal driver
-- `extensions/pi/` - Pi extensions: context-file imports, the delegation gate, session bootstrap, and UI helpers
+- `extensions/pi/` - Pi extensions: context-file imports, session bootstrap, and UI helpers
 - `.agents/skills/` - local skills (`crew-delegation`, `lavish`, `obsidian`)
 
 ## Install
@@ -63,7 +63,8 @@ cd ~/ak
 and no polling loop. Read `docs/ak.md` for the model and the two proofs that
 make a push safe.
 
-Primary side, in a work repo:
+Primary side, in a work repo. You do most work directly in your own checkout; a crew
+is the escalation for work that is massive or must run in parallel:
 
 ```sh
 ak primary <target>                  # bind where reports wake you

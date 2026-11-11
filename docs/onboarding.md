@@ -53,6 +53,8 @@ ak
 
 ## Bind a primary, then spawn the first crew
 
+You only need this when you delegate. Do normal work directly in your own checkout; bind a primary and spawn a crew when a task is massive or needs several tracks running at once.
+
 From the repo you are working in:
 
 ```sh

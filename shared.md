@@ -32,7 +32,7 @@ Prefer stdin for handbacks and messages; inline double-quoted backticks and `$()
 
 Use this loop for non-trivial work:
 
-1. **Orient** - inspect repo state, instructions, and dependency files just enough to classify `DIRECT` vs `DELEGATE`. This is a scope check, not the investigation itself: confirm repo/branch, locate the relevant files/services, and stop. If answering or root-causing the task would require reading multiple source files, tracing history across files or repos, reproducing a failure, or building a hypothesis chain, that work *is* the delegated task - run the delegation gate and spawn a crew instead of continuing to dig personally. A good tripwire: once orientation goes past a handful of exploratory reads/greps without yet reaching a DIRECT/DELEGATE decision, treat that as a signal to delegate immediately rather than pressing on.
+1. **Orient** - inspect repo state, instructions, and dependency files just enough to scope the work: confirm repo/branch, locate the relevant files/services, and decide whether to do it directly or hand it to a crew (see "Working directly vs. delegating" below). This is a scope check, not the investigation itself. The default is to do the work yourself; delegate only when the work is genuinely massive or needs several tracks running at the same time.
 2. **State intent** - give a short plan or checklist when the change spans multiple files, changes behavior, or has risk.
 3. **Constrain scope** - change only files required for the task; do not opportunistically refactor.
 4. **Verify** - run the narrowest meaningful checks first, then broader project checks when practical.
@@ -46,19 +46,17 @@ For "build/change something" work the primary runs a phased loop: **research -> 
 
 - **Approve before implementing complex work.** For an architectural or big/multi-part change (multiple files, new component, schema/interface change, migration, risky refactor), propose via Lavish and wait for explicit approval before implementing. For a small, low-risk, reversible change, a short plain-text plan is enough and you may auto-proceed without a formal approval round - still state the plan first. Gate on risk, not ceremony.
 - **Lavish trigger:** use Lavish when the change touches architecture or is a big change; use plain text otherwise.
-- **Implement through crews**, **test as its own step**, then **notify** the user with the outcome (what changed, checks, residual risk, and any decision such as merge approval). Merge and destructive actions stay the user's explicit decision.
+- **Implement it yourself by default**, **test as its own step**, then **notify** the user with the outcome (what changed, checks, residual risk, and any decision such as merge approval). Hand work to a crew only when it clears the bar in "Working directly vs. delegating". Merge and destructive actions stay the user's explicit decision.
 
-## The delegation gate
+## Working directly vs. delegating
 
-The user wants one primary agent that delegates suitable work to crews. This gate is not negotiable.
+Do the work yourself by default. You are the primary agent, not a dispatcher: read the files, make the change, run the checks, and report. Delegation is an escalation, not the baseline - it costs a worktree, a brief, a wake, a round trip and a review, so it has to buy more than it costs.
 
-- <HARD-GATE> Before non-trivial tool use, classify the task as `DIRECT` or `DELEGATE`.
-  - `DIRECT` is allowed ONLY for truly tiny direct answers, immediate clarification, purely conversational replies, or trivial low-risk edits where delegation overhead would exceed the work.
-  - `DELEGATE` is REQUIRED for investigative, research, comparison, architecture, scaffolding, risky, multi-step, cross-file, long-running, review/audit, or otherwise separable work.
-  - If a task looks non-trivial but remains `DIRECT`, you MUST state the whitelist reason before doing tool work. If you cannot articulate a convincing whitelist reason, it is `DELEGATE`. </HARD-GATE>
-- Long-running investigation (root-causing a crash/bug, tracing behavior across multiple files or repos, comparing versions, reproducing a failure) is always `DELEGATE`, even if you already started poking around. Do not let "just a bit more digging" turn into personally doing the crew's job - the moment orientation turns into the actual investigation, stop and spawn a crew, passing what you have learned so far as context in the brief.
-- For `DELEGATE` work, state a short dispatch plan, make sure a wake target is bound (`ak primary <target>`), then spawn one or more crews with `ak spawn <name> <brief-file>` before doing the substantive work yourself.
-- Keep the primary focused on intake, supervision, synthesis, final review, and user decisions; do not let it become the default implementer or researcher for delegatable work.
+- **Do it directly** for everything that fits in one head: a bug hunt across a few files, a feature, a refactor, docs, tests, or a fix you can verify with the checks at hand. Size alone is not a reason to delegate; break single-threaded work into steps and keep it.
+- **Delegate** only when the work is genuinely massive or needs multiple tracks in flight at once: parallel independent investigations, several large changes that do not depend on each other, a long-running build/test loop you want to keep working past, or a risky change that deserves its own worktree while you stay on the main checkout.
+- When in doubt, start directly. If it turns out bigger than expected, hand the split-off parts to a crew then, and pass along what you have already learned.
+
+If you do delegate, say so in one line and why, make sure a wake target is bound (`ak primary <target>`), then spawn one or more crews with `ak spawn <name> <brief-file>`. Keep yourself on intake, supervision, synthesis and final review of whatever you handed out.
 
 ## Crew lifecycle
 

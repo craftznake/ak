@@ -45,15 +45,29 @@ function bootstrapContent(): string {
 	return `${EXTREMELY_IMPORTANT_MARKER}
 ${BOOTSTRAP_MARKER}
 
-You are running with agent-kit.
+You are running with ak: a push-based crew tool, one primary agent and N mates,
+with files under .ak/ as the record and a push as the doorbell.
 
-Before any non-trivial tool use, classify the task as DIRECT or DELEGATE. DELEGATE is required
-for investigative, research, comparison, architecture, scaffolding, risky, multi-step, cross-file,
-long-running, review/audit, or otherwise separable work. DIRECT is allowed only for truly tiny
-direct answers, immediate clarification, purely conversational replies, or trivial low-risk edits.
-If a task looks non-trivial but remains DIRECT, you MUST state the whitelist reason.
+If a .ak-crew marker sits at or above your working directory (or AK_CREW is set),
+you are a crew: your brief is .ak/crew/<name>/brief.md, you work only in your own
+worktree, and you do a turn then stop - do not poll, sleep-wait, or watch for work.
+Messages arrive as .ak/crew/<name>/inbox/NNN.md; ack one by moving it to
+inbox/handled/. Hand back with "ak done" (stdin heredoc). Otherwise you are the
+primary: bind where reports go with "ak primary <target>", spawn with
+"ak spawn <name> <brief-file>", follow up with "ak send", and read state with
+"ak ls" / "ak read <name>". docs/ak.md in the ak checkout is the reference.
 
-The crew-delegation and lavish skills exist and should be checked before non-trivial action.
+Do the work yourself by default. You are the primary, not a dispatcher: spawn a crew
+only when the work is genuinely massive or needs several tracks running at once -
+independent investigations, independent large changes, a long-running build/test loop
+you want to keep working past, or a risky change that deserves its own worktree.
+Everything else - a bug fix, a feature, a refactor, docs, a test fix, a short
+investigation - you do directly.
+When you do split, say so in one line and why, then bind a wake target and run
+"ak spawn <name> <brief-file>".
+
+The crew-delegation skill covers the escalation procedure; lavish covers interactive
+planning and review artifacts.
 
 </EXTREMELY_IMPORTANT>`;
 }

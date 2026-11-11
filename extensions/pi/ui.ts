@@ -1,15 +1,15 @@
 /**
- * ui: recreates the "breadcrumb footer + vim-style mode badge" look
- * requested from a reference screenshot (path > branch > model > thinking >
- * context gauge, plus a second usage/quota line, and a NORMAL/INSERT badge
- * on the editor's bottom border).
+ * ui: recreates the "breadcrumb footer" look requested from a reference
+ * screenshot (path > branch > model > thinking > context gauge, plus a
+ * second usage/quota line).
  *
- * Two independent pieces, each toggleable:
- *
- * 1. Custom footer (`/statusline [on|off]`) - ON by default. Purely
- *    cosmetic, safe to leave on:
- *      line 1: cwd > git branch (+ dirty marker) > model > thinking level >
- *              context-window gauge/percent/tokens
+ * Custom footer (`/statusline [on|off]`) - ON by default. Purely cosmetic,
+ * safe to leave on:
+ *      line 1: cwd > branch (+ dirty marker) > model > thinking level >
+ *              context-window gauge/percent/tokens. "Branch" is the git branch,
+ *              except inside a jj repo (colocated or not): jj keeps git HEAD
+ *              detached, so pi's branch provider says "detached" there. We read
+ *              jj instead and show `bookmark@change` (or just `@change`).
  *      line 2: provider usage/quota gauges (e.g. "5h" / "Week" windows),
  *              best-effort - only appears once the provider actually sends
  *              rate-limit-style response headers we can parse (see
@@ -19,17 +19,11 @@
  *              omitted. Use `/statusline headers` to inspect what was
  *              captured, and `/statusline demo` to preview the line with
  *              fake numbers.
- *
- * 2. Vim-style modal editor with a mode badge (`/vim-mode [on|off]`) - OFF
- *    by default because it changes how typing works (you must press `i` to
- *    enter insert mode before typing, `Escape` to go back to normal mode).
- *    Turn it on if you actually want the modal-editing behavior shown in the
- *    screenshot; otherwise leave it off and just enjoy the footer.
  */
 
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { CustomEditor } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
+import { existsSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -43,6 +37,21 @@ function homeRelative(p: string): string {
     if (p.startsWith(home + path.sep)) return `~${p.slice(home.length)}`;
     return p;
 }
+
+/** Nearest ancestor of `cwd` that is a jj repo (or workspace) root, if any. */
+function findJjRoot(cwd: string): string | null {
+    let dir = cwd;
+    for (;;) {
+        if (existsSync(path.join(dir, ".jj"))) return dir;
+        const parent = path.dirname(dir);
+        if (parent === dir) return null;
+        dir = parent;
+    }
+}
+
+// `bookmarks` is empty when @ carries none; `empty` is the working-copy
+// commit's emptiness after the implicit snapshot the jj command performs.
+const JJ_STATE_TEMPLATE = 'bookmarks ++ "\t" ++ change_id.short(8) ++ "\t" ++ if(empty, "clean", "dirty")';
 
 function trimNum(v: number): string {
     return Number.isInteger(v) ? String(v) : v.toFixed(1);
@@ -188,7 +197,6 @@ function parseUsageWindows(headers: Record<string, string>): UsageWindow[] {
 
 export default function statusUI(pi: ExtensionAPI) {
     let footerEnabled = true;
-    let vimEnabled = true;
     let demoMode = false;
 
     // Latest ExtensionContext seen from any event. Extension contexts expose
@@ -200,6 +208,9 @@ export default function statusUI(pi: ExtensionAPI) {
 
     const rateLimitHeaders: Record<string, string> = {};
     let gitDirty = false;
+    let jjRoot: string | null = null;
+    let jjLabel: string | null = null;
+    let jjDirty = false;
 
     const captureCtx = (ctx: ExtensionContext) => {
         latestCtx = ctx;
@@ -228,6 +239,23 @@ export default function statusUI(pi: ExtensionAPI) {
         }
     }
 
+    /** `main@ysoumsqu`, or `@ysoumsqu` when the working copy has no bookmark. */
+    async function readJjState(root: string): Promise<{ label: string; dirty: boolean } | null> {
+        try {
+            const result = await pi.exec("jj", ["log", "--no-graph", "-r", "@", "-T", JJ_STATE_TEMPLATE], {
+                cwd: root,
+                timeout: 4000,
+            });
+            if (result.code !== 0) return null;
+            const [rawBookmarks = "", changeId = "", dirtyFlag = ""] = result.stdout.trim().split("\t");
+            const bookmarks = rawBookmarks.split(/\s+/).filter(Boolean);
+            const label = bookmarks.length > 0 ? `${bookmarks.join(",")}@${changeId}` : `@${changeId}`;
+            return { label, dirty: dirtyFlag === "dirty" };
+        } catch {
+            return null;
+        }
+    }
+
     function getUsageWindows(): UsageWindow[] {
         if (demoMode) {
             return [
@@ -245,37 +273,68 @@ export default function statusUI(pi: ExtensionAPI) {
         }
         ctx.ui.setFooter((tui, theme, footerData) => {
             requestFooterRender = () => tui.requestRender();
-            const branchUnsub = footerData.onBranchChange(() => tui.requestRender());
 
+            // jj keeps git HEAD detached, so pi's branch provider reports
+            // "detached" for every colocated jj repo (and for a plain jj repo
+            // there is no git HEAD to read at all). In a jj repo, read jj's
+            // own working-copy state instead and leave git as the fallback.
             const cwd = latestCtx?.cwd ?? ctx.cwd;
-            let gitTimer: ReturnType<typeof setInterval> | undefined;
-            if (footerData.getGitBranch() !== null) {
-                const poll = () => {
-                    void refreshGitDirty(cwd).then((dirty) => {
-                        if (dirty !== gitDirty) {
-                            gitDirty = dirty;
-                            tui.requestRender();
-                        }
-                    });
-                };
-                poll();
-                gitTimer = setInterval(poll, 5000);
-            }
+            const currentCwd = () => latestCtx?.cwd ?? cwd;
+            jjRoot = findJjRoot(currentCwd());
+
+            const refreshVcs = async () => {
+                const root = findJjRoot(currentCwd());
+                if (root) {
+                    const state = await readJjState(root);
+                    jjRoot = root;
+                    if (state && (state.label !== jjLabel || state.dirty !== jjDirty)) {
+                        jjLabel = state.label;
+                        jjDirty = state.dirty;
+                        tui.requestRender();
+                    }
+                    return;
+                }
+                if (jjRoot !== null) {
+                    jjRoot = null;
+                    jjLabel = null;
+                    jjDirty = false;
+                    tui.requestRender();
+                }
+                // No git repo either (pi reports no branch): nothing to poll.
+                if (footerData.getGitBranch() === null) return;
+                const dirty = await refreshGitDirty(currentCwd());
+                if (dirty !== gitDirty) {
+                    gitDirty = dirty;
+                    tui.requestRender();
+                }
+            };
+
+            const branchUnsub = footerData.onBranchChange(() => {
+                tui.requestRender();
+                void refreshVcs();
+            });
+
+            void refreshVcs();
+            const vcsTimer = setInterval(() => void refreshVcs(), 5000);
 
             return {
                 dispose() {
                     branchUnsub();
-                    if (gitTimer) clearInterval(gitTimer);
+                    clearInterval(vcsTimer);
                     requestFooterRender = undefined;
                 },
                 invalidate() { },
                 render(width: number): string[] {
                     const sep = theme.fg("dim", " > ");
-                    const branch = footerData.getGitBranch();
+                    // Inside a jj repo the git branch is always "detached", which
+                    // says nothing; jj's bookmark/change is the real identity. If jj
+                    // is unavailable, show no branch rather than a lie.
+                    const branch = jjRoot ? jjLabel : footerData.getGitBranch();
+                    const dirty = jjRoot ? jjDirty : gitDirty;
 
                     const line1Parts: string[] = [theme.fg("text", homeRelative(latestCtx?.cwd ?? cwd))];
                     if (branch) {
-                        const dirtyMark = gitDirty ? theme.fg("warning", " *") : "";
+                        const dirtyMark = dirty ? theme.fg("warning", " *") : "";
                         line1Parts.push(theme.fg("accent", branch) + dirtyMark);
                     }
                     const c = latestCtx;
@@ -317,8 +376,7 @@ export default function statusUI(pi: ExtensionAPI) {
                     // built-in footer is the only thing that draws ctx.ui.setStatus()
                     // entries (footer-data-provider.d.ts: getExtensionStatuses()). So
                     // passing the factory here silently drops every status segment
-                    // ("ak @imports on", the delegation-gate counter, ...) unless we
-                    // render them ourselves.
+                    // ("ak @imports on", ...) unless we render them ourselves.
                     //
                     // Mirrors pi's built-in footer (FooterComponent.render, which calls
                     // its local sanitizeStatusText): sorted by key, whitespace collapsed,
@@ -367,320 +425,6 @@ export default function statusUI(pi: ExtensionAPI) {
 
             setFooter(ctx);
             ctx.ui.notify(`Statusline footer ${footerEnabled ? "enabled" : "disabled"}`, "info");
-        },
-    });
-
-    // -------------------------------------------------------------------
-    // Vim-style modal editor with a NORMAL/INSERT mode badge (opt-in)
-    // -------------------------------------------------------------------
-
-    type Mode = "normal" | "insert";
-
-    // Editor (from pi-tui) marks most of its cursor/edit helpers as
-    // TypeScript-`private`, which only blocks *design-time* access - at
-    // runtime they're plain methods on the instance. `Editor.handleInput`
-    // dispatches to them based on keybinding matches (e.g. ctrl+left ->
-    // moveWordBackwards()), but there's no default keybinding we can just
-    // forward a synthetic escape sequence for to trigger word motion, undo,
-    // line-start/end, etc. So for vim motions beyond plain arrows we call
-    // the underlying methods directly via this cast.
-    interface EditorInternals {
-        moveWordBackwards(): void;
-        moveWordForwards(): void;
-        moveToLineStart(): void;
-        moveToLineEnd(): void;
-        handleForwardDelete(): void;
-        addNewLine(): void;
-        undo(): void;
-        pushUndoSnapshot(): void;
-        setCursorCol(col: number): void;
-        state: { lines: string[]; cursorLine: number; cursorCol: number };
-    }
-
-    type WordCharClass = "space" | "word" | "punct";
-
-    function charClass(ch: string): WordCharClass {
-        if (/\s/.test(ch)) return "space";
-        if (/[A-Za-z0-9_]/.test(ch)) return "word";
-        return "punct";
-    }
-
-    /**
-     * vim `e` motion: index of the last character of the current/next word,
-     * scanning forward from (but not including) `col` on a single line.
-     * There's no built-in Editor equivalent (only word-start motions), so
-     * this is a small local approximation - good enough for a single-line
-     * prompt box, not a full vim word-object implementation.
-     */
-    function wordEndIndex(line: string, col: number): number {
-        const n = line.length;
-        if (n === 0) return 0;
-        let i = Math.min(col + 1, n - 1);
-        while (i < n && charClass(line[i]!) === "space") i++;
-        if (i >= n) return n - 1;
-        const cls = charClass(line[i]!);
-        while (i + 1 < n && charClass(line[i + 1]!) === cls) i++;
-        return i;
-    }
-
-    type OperatorMotion = "w" | "b" | "e" | "$" | "0" | "h" | "l";
-    const OPERATOR_MOTIONS: OperatorMotion[] = ["w", "b", "e", "$", "0", "h", "l"];
-
-    // Note: the `theme` param that setEditorComponent's factory receives is a
-    // stripped-down EditorTheme (border color + select-list theme only), not
-    // the full Theme with .fg()/.bg(). For a colored badge we read the full
-    // Theme from `latestCtx.ui.theme` (same object session_start/etc. give us)
-    // instead, falling back to a plain unstyled label if unavailable.
-    class VimEditor extends CustomEditor {
-        mode: Mode = "insert";
-        private pendingOperator: "d" | "c" | null = null;
-
-        private get internal(): EditorInternals {
-            return this as unknown as EditorInternals;
-        }
-
-        private deleteCurrentLine(): void {
-            const ed = this.internal;
-            ed.pushUndoSnapshot();
-            const { lines } = ed.state;
-            if (lines.length <= 1) {
-                lines[0] = "";
-                ed.state.cursorLine = 0;
-            } else {
-                lines.splice(ed.state.cursorLine, 1);
-                if (ed.state.cursorLine >= lines.length) ed.state.cursorLine = lines.length - 1;
-            }
-            ed.setCursorCol(Math.min(ed.state.cursorCol, (lines[ed.state.cursorLine] ?? "").length));
-            this.onChange?.(this.getText());
-        }
-
-        private changeCurrentLine(): void {
-            const ed = this.internal;
-            ed.pushUndoSnapshot();
-            ed.state.lines[ed.state.cursorLine] = "";
-            ed.setCursorCol(0);
-            this.onChange?.(this.getText());
-            this.mode = "insert";
-        }
-
-        /** Delete text between two (line, col) positions, order-independent. */
-        private deleteBetween(aLine: number, aCol: number, bLine: number, bCol: number): void {
-            const ed = this.internal;
-            const [fromLine, fromCol, toLine, toCol] =
-                aLine < bLine || (aLine === bLine && aCol <= bCol) ? [aLine, aCol, bLine, bCol] : [bLine, bCol, aLine, aCol];
-            if (fromLine === toLine && fromCol === toCol) return;
-            ed.pushUndoSnapshot();
-            const { lines } = ed.state;
-            if (fromLine === toLine) {
-                const line = lines[fromLine] ?? "";
-                lines[fromLine] = line.slice(0, fromCol) + line.slice(toCol);
-            } else {
-                const firstLine = lines[fromLine] ?? "";
-                const lastLine = lines[toLine] ?? "";
-                lines.splice(fromLine, toLine - fromLine + 1, firstLine.slice(0, fromCol) + lastLine.slice(toCol));
-            }
-            ed.state.cursorLine = fromLine;
-            ed.setCursorCol(fromCol);
-            this.onChange?.(this.getText());
-        }
-
-        /** Apply the pending `d`/`c` operator combined with a motion key. */
-        private applyOperatorMotion(motion: OperatorMotion): void {
-            const operator = this.pendingOperator;
-            this.pendingOperator = null;
-            if (!operator) return;
-
-            const ed = this.internal;
-            const startLine = ed.state.cursorLine;
-            const startCol = ed.state.cursorCol;
-            const startLineText = ed.state.lines[startLine] ?? "";
-            let endLine = startLine;
-            let endCol = startCol;
-
-            switch (motion) {
-                case "w":
-                    if (operator === "c") {
-                        // vim quirk: "cw" behaves like "ce" (stops at word end, doesn't
-                        // eat trailing whitespace the way "dw" would).
-                        endCol = wordEndIndex(startLineText, startCol) + 1;
-                    } else {
-                        ed.moveWordForwards();
-                        endLine = ed.state.cursorLine;
-                        endCol = ed.state.cursorCol;
-                    }
-                    break;
-                case "b":
-                    ed.moveWordBackwards();
-                    endLine = ed.state.cursorLine;
-                    endCol = ed.state.cursorCol;
-                    break;
-                case "e":
-                    endCol = wordEndIndex(startLineText, startCol) + 1; // inclusive of last char
-                    break;
-                case "$":
-                    endCol = startLineText.length; // exclusive end already covers last char
-                    break;
-                case "0":
-                    endCol = 0;
-                    break;
-                case "h":
-                    endCol = Math.max(0, startCol - 1);
-                    break;
-                case "l":
-                    endCol = startCol + 1;
-                    break;
-            }
-
-            this.deleteBetween(startLine, startCol, endLine, endCol);
-            if (operator === "c") this.mode = "insert";
-        }
-
-        handleInput(data: string): void {
-            if (matchesKey(data, "escape")) {
-                this.pendingOperator = null;
-                if (this.mode === "insert") {
-                    this.mode = "normal";
-                    return;
-                }
-                super.handleInput(data);
-                return;
-            }
-
-            if (this.mode === "insert") {
-                super.handleInput(data);
-                return;
-            }
-
-            // Two-key normal-mode commands: "dd"/"cc" (whole line), or an
-            // operator ("d"/"c") followed by a motion ("dw", "de", "cb", ...).
-            if (this.pendingOperator) {
-                const operator = this.pendingOperator;
-                if (data === operator) {
-                    this.pendingOperator = null;
-                    if (operator === "d") this.deleteCurrentLine();
-                    else this.changeCurrentLine();
-                    return;
-                }
-                if ((OPERATOR_MOTIONS as string[]).includes(data)) {
-                    this.applyOperatorMotion(data as OperatorMotion);
-                    return;
-                }
-                // Unsupported combo (e.g. "dx") - cancel the pending operator.
-                this.pendingOperator = null;
-                return;
-            }
-
-            const ed = this.internal;
-            switch (data) {
-                // Mode changes
-                case "i":
-                    this.mode = "insert";
-                    return;
-                case "a":
-                    super.handleInput("\x1b[C"); // move right, then insert (vim "append")
-                    this.mode = "insert";
-                    return;
-                case "A":
-                    ed.moveToLineEnd();
-                    this.mode = "insert";
-                    return;
-                case "I":
-                    ed.moveToLineStart();
-                    this.mode = "insert";
-                    return;
-                case "o":
-                    ed.moveToLineEnd();
-                    ed.addNewLine();
-                    this.mode = "insert";
-                    return;
-                // Character motion
-                case "h":
-                    super.handleInput("\x1b[D");
-                    return;
-                case "j":
-                    super.handleInput("\x1b[B");
-                    return;
-                case "k":
-                    super.handleInput("\x1b[A");
-                    return;
-                case "l":
-                    super.handleInput("\x1b[C");
-                    return;
-                // Word motion
-                case "w":
-                    ed.moveWordForwards();
-                    return;
-                case "e": {
-                    const line = ed.state.lines[ed.state.cursorLine] ?? "";
-                    ed.setCursorCol(wordEndIndex(line, ed.state.cursorCol));
-                    return;
-                }
-                case "b":
-                    ed.moveWordBackwards();
-                    return;
-                // Line motion
-                case "0":
-                    ed.moveToLineStart();
-                    return;
-                case "$":
-                    ed.moveToLineEnd();
-                    return;
-                // Editing
-                case "x":
-                    ed.handleForwardDelete();
-                    return;
-                case "u":
-                    ed.undo();
-                    return;
-                case "d":
-                case "c":
-                    this.pendingOperator = data;
-                    return;
-            }
-            // Let ctrl+c / app shortcuts through; swallow other printable keys.
-            if (data.length === 1 && data.charCodeAt(0) >= 32) return;
-            super.handleInput(data);
-        }
-
-        render(width: number): string[] {
-            const lines = super.render(width);
-            if (lines.length === 0) return lines;
-            const fullTheme = latestCtx?.ui.theme;
-            const badge = fullTheme
-                ? this.mode === "normal"
-                    ? fullTheme.bg("selectedBg", fullTheme.fg("accent", fullTheme.bold(" NORMAL ")))
-                    : fullTheme.fg("dim", " INSERT ")
-                : this.mode === "normal"
-                    ? " NORMAL "
-                    : " INSERT ";
-            const badgeWidth = visibleWidth(badge);
-            const lastLine = lines[lines.length - 1]!;
-            lines[lines.length - 1] = truncateToWidth(lastLine, Math.max(0, width - badgeWidth), "") + badge;
-            return lines;
-        }
-    }
-
-    function applyVimMode(ctx: ExtensionContext) {
-        ctx.ui.setEditorComponent(vimEnabled ? (tui, theme, kb) => new VimEditor(tui, theme, kb) : undefined);
-    }
-
-    pi.on("session_start", (_event, ctx) => applyVimMode(ctx));
-
-    pi.registerCommand("vim-mode", {
-        description: "Toggle vim-style modal editing with a NORMAL/INSERT badge (usage: /vim-mode [on|off])",
-        handler: async (args, ctx) => {
-            const arg = args.trim().toLowerCase();
-            if (arg === "on") vimEnabled = true;
-            else if (arg === "off") vimEnabled = false;
-            else vimEnabled = !vimEnabled;
-
-            applyVimMode(ctx);
-            ctx.ui.notify(
-                vimEnabled
-                    ? "Vim mode enabled - press Escape for NORMAL mode, i for INSERT mode."
-                    : "Vim mode disabled - back to normal typing.",
-                "info",
-            );
         },
     });
 }
