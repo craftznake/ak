@@ -6,7 +6,7 @@ Use this repo either globally for your machine-wide agent behavior, or per repo 
 
 - `sh`, `awk`, `jq` - `bin/ak` needs nothing else
 - `jj` if your repos are jj repos, otherwise `git` - `ak spawn` creates one isolated workspace per crew from whichever the repo uses
-- a terminal driver for the transport: `AK_TRANSPORT=hc` (default), `rex` if that is your terminal server, or `none` to write files without waking anyone
+- a terminal driver for the transport: `hc` (default) - `AK_TRANSPORT=none` writes the files and wakes nobody
 - your agent harnesses: Pi, Claude Code, opencode, etc.
 - `node`/`npm`/`npx` if you want the Lavish review loop
 
@@ -59,7 +59,7 @@ From the repo you are working in:
 ak primary <target>
 ```
 
-`<target>` is where a crew's report should wake you: your agent's terminal address on the transport you use. With `rex` a target is `session@block`, because Rex resolves a block only inside its own session; a bare target means the caller's own session.
+`<target>` is where a crew's report should wake you: your agent's terminal address on `hc` - `t7`, `t1b`, or the name given at spawn, `ak-<crew>` - as `hc ls` shows it.
 
 The binding is recorded in `.ak/primary` and the transport in `.ak/transport`, and `ak spawn` records `transport=` in each crew's `meta`, so a crew pushing from another terminal server environment uses the driver its primary was bound with. The transport is recorded, never inherited: an agent's environment comes from the terminal server, so an `AK_TRANSPORT` exported in the shell that ran `ak spawn` never reaches the crew. `ak primary` with no argument prints the current binding.
 

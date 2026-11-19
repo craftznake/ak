@@ -5,7 +5,7 @@ files on disk as the only source of truth. Seven hundred lines of POSIX sh, one
 terminal driver, readable in ten minutes. Its whole design is about never
 reporting a wrong wake as a right one.
 
-Requires `sh`, `awk`, `jq`, and the transport tool you select; `ak spawn` also
+Requires `sh`, `awk`, `jq`, and `hc` - the terminal driver; `ak spawn` also
 needs `jj` (in a jj repo) or `git`.
 
 ## The model
@@ -73,9 +73,11 @@ ak-min             running       1       0      0    2m    unacked
 old-mate           spawn-failed  0       0      0    -     spawn-failed
 ```
 
-Flags: `spawn-failed`, `undelivered` (the push never reached an agent),
-`unconfirmed` (typed, but the agent never visibly reacted), `unacked` (an unread
-message older than `AK_ACK_GRACE_SECS`, default 600).
+Flags: `bad-transport:<value>` (the driver the crew would wake with is not
+`hc`/`none`, so it cannot be pushed to), `spawn-failed`, `undelivered` (the push
+never reached an agent), `unconfirmed` (typed, but the agent never visibly
+reacted), `unacked` (an unread message older than `AK_ACK_GRACE_SECS`, default
+600).
 
 `ak prune` deletes a crew's `.ak/crew/<name>/` and its workspace. It is the only
 verb that deletes, so it refuses by default while the crew's state is `running`
@@ -112,14 +114,15 @@ exists. `AK_TRANSPORT` picks it:
 | `AK_TRANSPORT` | probe | send | spawn | close |
 | --- | --- | --- | --- | --- |
 | `hc` (default) | `hc get <t> --json`: live, with a status record carrying an `app` | `hc send <t> <text>` (pastes and submits) | `hc run --bg --name ak-<name> ... -- <shell> -lic <agent>` | `hc kill <t>`, then `hc rm <t>` |
-| `rex` | `rex block call -b <t> program_status`: a record carrying an `app` | `rex send -b <t>`, then `rex send-key -b <t> enter` | `rex window new -s <session> ...` | `rex block close -s <session> <block>` |
 | `none` | nothing to prove | nothing | nothing: files are written and reported as "no transport" | nothing: no pane was opened |
 
-Everything else in `ak` is files and text. For `rex`, `AK_REX_SERVER` is passed
-as `rex -S <server> --autostart=false` (the `REX_SERVER` environment variable is
-not a server selector) and `AK_REX_SESSION` names the session, else `ak spawn`
-creates one. Rex exposes no after-the-fact agent-state evidence, so a rex push
-that cannot be confirmed is reported as text-delivery-only.
+Everything else in `ak` is files and text. `hc` is the driver a real crew runs
+on; `none` writes the record and wakes nobody, which is what the tests and a
+terminal-less machine need. Any other value is an unknown driver: the verbs
+that push or spawn (`spawn`, `send`, `done`, binding `primary`) refuse it and do
+nothing, while the read-only verbs (`ls`, `read`, `prune`) stay usable and
+report it, so a stale `.ak/transport` or crew `meta` can be diagnosed and
+cleaned up instead of deadlocking every command.
 
 ## Spawn
 
@@ -154,7 +157,7 @@ and the post-push confirmation.
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `AK_TRANSPORT` | `hc` | which terminal driver to use |
+| `AK_TRANSPORT` | `hc` | terminal driver: `hc`, or `none` for write-only |
 | `AK_PRIMARY` | - | overrides `.ak/primary` |
 | `AK_CREW` | - | overrides the `.ak-crew` marker |
 | `AK_ROOT` | - | overrides repo-root discovery |
@@ -162,7 +165,6 @@ and the post-push confirmation.
 | `AK_SPAWN_SECS` | `60` | bounded readiness wait while spawning |
 | `AK_CONFIRM_SECS` | `5` | bounded post-push confirmation wait |
 | `AK_ACK_GRACE_SECS` | `600` | unacked-age flag threshold for `ak ls` |
-| `AK_REX_SERVER` / `AK_REX_SESSION` | - | rex endpoint / session |
 
 ## Tests
 
@@ -170,6 +172,8 @@ and the post-push confirmation.
 asserts that the fake is what ran, and covers durable send with monotonic ids,
 ack, the verify-before-push refusal (asserting **nothing** was typed into a
 non-agent target), undelivered marking, delivered vs unconfirmed, `ak done`
-pushing to the bound primary, `ak ls` flags, both spawn handshakes, and `ak
+pushing to the bound primary, `ak ls` flags, both spawn handshakes, an unknown
+transport (refused by the pushing verbs and do-nothing there, non-fatal and
+flagged for `ls`, `read` and `prune`), and `ak
 prune`: the three gates refusing and `--force` overriding each, `--dry-run`
 changing nothing, an unknown crew, and a crew whose pane is already dead.

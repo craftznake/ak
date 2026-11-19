@@ -1,12 +1,13 @@
 #!/usr/bin/env sh
-# Hermetic self-test for bin/ak. No real terminal tool is touched: fake `hc`
-# and `rex` are first on PATH and every test asserts that a fake is what ran.
+# Hermetic self-test for bin/ak. No real terminal tool is touched: a fake `hc`
+# is first on PATH and every test asserts that the fake is what ran.
 #
 # Covers: durable send + monotonic ids, ack (the handled/ move), verify-before-
 # push refusing a non-agent target (the nvim incident regression), undelivered
 # marking, delivered vs unconfirmed, `ak done` pushing to the bound primary,
-# `ak ls` flags, the proven primary bind, `ak ls --probe`'s stale flag, the
-# spawn handshake, and `ak prune` with its three gates.
+# `ak ls` flags, the proven primary bind, `ak ls --probe`'s stale flag, an
+# unknown transport failing loudly, the spawn handshake, and `ak prune` with
+# its three gates.
 set -eu
 
 AK=$(cd "$(dirname "$0")/.." && pwd)/bin/ak
@@ -98,44 +99,6 @@ PATH="$tmp/bin:$PATH"
 export PATH
 
 is "the fake terminal tool is what runs" "$(command -v hc)" "$tmp/bin/hc"
-
-# A fake `rex` that mimics the real block selector: -b takes a bare block, -s
-# scopes it to a session, and a composite session@block in -b is rejected the
-# way the real CLI rejects it. Only the session@block in $STUB_DIR/rex-live is
-# live; everything else is a dead block.
-cat >"$tmp/bin/rex" <<'STUB'
-#!/usr/bin/env sh
-printf '%s\n' "$*" >>"$REX_LOG"
-[ "$1" = block ] && [ "$2" = call ] || { printf 'fake rex: unsupported: %s\n' "$*" >&2; exit 2; }
-shift 2
-blk= sess= method=
-while [ $# -gt 0 ]; do
-    case $1 in
-    -b) blk=$2; shift 2 ;;
-    -s) sess=$2; shift 2 ;;
-    -*) shift ;;
-    *) method=$1; shift ;;
-    esac
-done
-case $blk in
-*@*)
-    printf 'Error: block target "%s" not found: "%s" is a session ID, not a block\n' "$blk" "$blk" >&2
-    exit 3
-    ;;
-esac
-[ -n "$sess" ] || { printf 'Error: block target "%s" not found\n' "$blk" >&2; exit 3; }
-[ "$method" = program_status ] || { printf 'fake rex: unsupported method: %s\n' "$method" >&2; exit 2; }
-want=$(cat "$STUB_DIR/rex-live" 2>/dev/null || true)
-if [ -n "$want" ] && [ "$sess@$blk" = "$want" ]; then
-    printf '{"records":[{"state":"done","app":"pi"}]}\n'
-    exit 0
-fi
-printf 'Error: block target "%s" not found: session scope: session "%s" not found\n' "$blk" "$sess" >&2
-exit 3
-STUB
-chmod +x "$tmp/bin/rex"
-export REX_LOG="$tmp/rex.log"
-: >"$REX_LOG"
 
 # t5: a live agent that starts working when it is sent something.
 cat >"$STUB_DIR/get-t5.json" <<'JSON'
@@ -392,66 +355,186 @@ like "the log records the unconfirmed rc" \
     "$(tail -n 1 "$tmp/repo/.ak/crew/mutemate/log")" "rc=12"
 # --- 9. the primary bind is proven before it is recorded -------------------
 echo "== the primary bind is proven, and a stale bind is visible =="
-is "the fake rex is what runs" "$(command -v rex)" "$tmp/bin/rex"
-live='session:01a1c0de-0000-7a6f-bc40-752105cdb5d4@block:01a1c0de-1111-7c87-beb6-7b41c9a0c1d1'
-dead='session:01a1dead-0000-7a6f-bc40-752105cdb5d4@block:01a1dead-1111-7c87-beb6-7b41c9a0c1d1'
-printf '%s\n' "$live" >"$STUB_DIR/rex-live"
+# t8: a live agent that is nobody's crew target, so it can be the primary.
+live=t8
+dead=tdead
+cat >"$STUB_DIR/get-$live.json" <<'JSON'
+{"address":"t8","state":"live","status":{"app":"pi","state":"idle"},"turn":1}
+JSON
+rm -f "$STUB_DIR/get-$dead.json" # nothing answers for the dead address
 printf 't5\n' >"$tmp/repo/.ak/primary"
 
-# The rex target is ak's own composite; rex itself takes -b <block> -s <session>.
-: >"$REX_LOG"
+: >"$STUB_LOG"
 rc=0
-AK_TRANSPORT=rex run_ak primary "$dead" >"$tmp/out" 2>"$tmp/err" || rc=$?
+AK_TRANSPORT=hc run_ak primary "$dead" >"$tmp/out" 2>"$tmp/err" || rc=$?
 rc_is "ak primary refuses an unprovable target" "$rc" 1
-like "the refusal names the target" "$(cat "$tmp/err")" "block:01a1dead-1111"
+like "the refusal names the target" "$(cat "$tmp/err")" "$dead"
 like "the refusal says why" "$(cat "$tmp/err")" "not a proven live agent"
 like "the refusal points at the record" "$(cat "$tmp/err")" ".ak/primary unchanged"
 is "an unprovable bind stores nothing" "$(cat "$tmp/repo/.ak/primary")" "t5"
 is "an unprovable bind stores no transport" "$(cat "$tmp/repo/.ak/transport")" "hc"
+is "an unprovable bind makes exactly one probe" "$(wc -l <"$STUB_LOG" | tr -d ' ')" "1"
+like "the probe asked hc for the target's own record" "$(cat "$STUB_LOG")" "get $dead --json"
 
+: >"$STUB_LOG"
 rc=0
-AK_TRANSPORT=rex run_ak primary "$live" >"$tmp/out" 2>"$tmp/err" || rc=$?
+AK_TRANSPORT=hc run_ak primary "$live" >"$tmp/out" 2>"$tmp/err" || rc=$?
 rc_is "ak primary proves and stores a live target" "$rc" 0
 is "the proven target is stored" "$(cat "$tmp/repo/.ak/primary")" "$live"
-is "the transport is stored with it" "$(cat "$tmp/repo/.ak/transport")" "rex"
-like "the probe split session@block into -s and -b" "$(cat "$REX_LOG")" \
-    "block call -b block:01a1c0de-1111-7c87-beb6-7b41c9a0c1d1 -s session:01a1c0de-0000-7a6f-bc40-752105cdb5d4 program_status"
+is "the transport is stored with it" "$(cat "$tmp/repo/.ak/transport")" "hc"
+like "the proven probe read the live agent's record" "$(cat "$STUB_LOG")" "get $live --json"
 
 # Reading the binding back says whether it still holds; it never writes.
 rc=0
-AK_TRANSPORT=rex run_ak primary >"$tmp/out" 2>"$tmp/err" || rc=$?
+AK_TRANSPORT=hc run_ak primary >"$tmp/out" 2>"$tmp/err" || rc=$?
 rc_is "ak primary read succeeds on a live bind" "$rc" 0
 is "the read still prints the target first" "$(sed -n 1p "$tmp/out")" "$live"
 like "the read states it is proven live" "$(cat "$tmp/out")" "proven live:"
 
 # Plain `ak ls` stays file-only; --probe is the opt-in transport call.
-: >"$REX_LOG"
+: >"$STUB_LOG"
 run_ak ls >"$tmp/ls"
 unlike "plain ls never flags the primary" "$(cat "$tmp/ls")" "primary-stale"
-is "plain ls makes no transport call" "$(wc -l <"$REX_LOG" | tr -d ' ')" "0"
+is "plain ls makes no transport call" "$(wc -l <"$STUB_LOG" | tr -d ' ')" "0"
 
-: >"$REX_LOG"
+: >"$STUB_LOG"
 run_ak ls --probe >"$tmp/ls"
 unlike "ls --probe does not flag a provable primary" "$(cat "$tmp/ls")" "primary-stale"
-is "ls --probe makes exactly one probe" "$(wc -l <"$REX_LOG" | tr -d ' ')" "1"
+is "ls --probe makes exactly one probe" "$(wc -l <"$STUB_LOG" | tr -d ' ')" "1"
 
-: >"$STUB_DIR/rex-live" # the bound block is gone: reload, kill, or a stale pair
+mv "$STUB_DIR/get-$live.json" "$STUB_DIR/get-$live.offline" # the terminal is gone
 run_ak ls --probe >"$tmp/ls"
 like "ls --probe flags a stale primary bind" "$(cat "$tmp/ls")" "primary-stale"
 like "the stale flag names the target" "$(cat "$tmp/ls")" "$live"
 like "the stale flag says why" "$(cat "$tmp/ls")" "cannot be proven live"
+mv "$STUB_DIR/get-$live.offline" "$STUB_DIR/get-$live.json"
 
-: >"$REX_LOG"
+: >"$STUB_LOG"
 AK_PRIMARY="$dead" run_ak ls >"$tmp/ls"
 unlike "plain ls stays silent about a stale bind" "$(cat "$tmp/ls")" "primary-stale"
-is "plain ls stays file-only with a stale bind" "$(wc -l <"$REX_LOG" | tr -d ' ')" "0"
+is "plain ls stays file-only with a stale bind" "$(wc -l <"$STUB_LOG" | tr -d ' ')" "0"
 
 rc=0
-AK_TRANSPORT=rex AK_PRIMARY="$dead" run_ak primary >"$tmp/out" 2>"$tmp/err" || rc=$?
+AK_TRANSPORT=hc AK_PRIMARY="$dead" run_ak primary >"$tmp/out" 2>"$tmp/err" || rc=$?
 rc_is "ak primary read fails on a stale bind" "$rc" 1
 is "the stale read still prints the target" "$(sed -n 1p "$tmp/out")" "$dead"
 like "the stale read says why" "$(cat "$tmp/err")" "not a proven live agent"
 is "the stale read leaves the record alone" "$(cat "$tmp/repo/.ak/primary")" "$live"
+
+# --- 9b. an unknown driver: refused to push, visible to read ----------------
+echo "== an unknown transport is refused by the verbs that push or spawn =="
+make_crew badt t5
+: >"$STUB_LOG"
+rc=0
+AK_TRANSPORT=bogus run_ak send badt "should not be written" >"$tmp/out" 2>"$tmp/err" || rc=$?
+if [ "$rc" -ne 0 ]; then ok "send refuses an unknown transport"; else bad "send refuses an unknown transport"; fi
+like "the send refusal names the transport" "$(cat "$tmp/err")" "unknown AK_TRANSPORT: bogus"
+like "the send refusal says what is supported" "$(cat "$tmp/err")" "supported: hc, none"
+[ -e "$tmp/repo/.ak/crew/badt/inbox/001.md" ] &&
+    bad "an unknown transport writes no message" || ok "an unknown transport writes no message"
+if grep -q '^send ' "$STUB_LOG"; then bad "an unknown transport types nothing"; else
+    ok "an unknown transport types nothing"
+fi
+
+: >"$STUB_LOG"
+rc=0
+AK_TRANSPORT=bogus run_ak spawn badspawn "$tmp/brief.md" >"$tmp/out" 2>"$tmp/err" || rc=$?
+if [ "$rc" -ne 0 ]; then ok "spawn refuses an unknown transport"; else
+    bad "spawn refuses an unknown transport"
+fi
+like "the spawn refusal names the transport" "$(cat "$tmp/err")" "unknown AK_TRANSPORT: bogus"
+[ -e "$tmp/repo/.ak/crew/badspawn" ] && bad "an unknown transport creates no crew" ||
+    ok "an unknown transport creates no crew"
+[ -e "$tmp/repo/.ak/worktrees/badspawn" ] && bad "an unknown transport creates no worktree" ||
+    ok "an unknown transport creates no worktree"
+
+before=$(cat "$tmp/repo/.ak/crew/crewA/report.md")
+rc=0
+(cd "$tmp/repo/work/crewA" && AK_TRANSPORT=bogus "$AK" done "should not be written") \
+    >"$tmp/out" 2>"$tmp/err" || rc=$?
+if [ "$rc" -ne 0 ]; then ok "done refuses an unknown transport"; else
+    bad "done refuses an unknown transport"
+fi
+like "the done refusal names the transport" "$(cat "$tmp/err")" "unknown AK_TRANSPORT: bogus"
+is "an unknown transport leaves the report alone" \
+    "$(cat "$tmp/repo/.ak/crew/crewA/report.md")" "$before"
+
+rc=0
+AK_TRANSPORT=bogus run_ak primary t5 >"$tmp/out" 2>"$tmp/err" || rc=$?
+if [ "$rc" -ne 0 ]; then ok "a bind refuses an unknown transport"; else
+    bad "a bind refuses an unknown transport"
+fi
+like "the bind refusal names the transport" "$(cat "$tmp/err")" "unknown AK_TRANSPORT: bogus"
+is "a refused bind stores nothing" "$(cat "$tmp/repo/.ak/primary")" "t8"
+is "a refused bind stores no transport" "$(cat "$tmp/repo/.ak/transport")" "hc"
+
+echo "== an unknown transport is visible, not fatal, to the read-only verbs =="
+: >"$STUB_LOG"
+rc=0
+AK_TRANSPORT=bogus run_ak ls >"$tmp/ls" 2>"$tmp/err" || rc=$?
+rc_is "ls survives an unknown transport" "$rc" 0
+like "ls still lists the crews" "$(cat "$tmp/ls")" "badt"
+like "ls reports the bad driver once" "$(cat "$tmp/ls")" "bad-transport bogus"
+like "the crew row carries the bad-driver flag" "$(grep '^badt ' "$tmp/ls")" "bad-transport:bogus"
+is "ls still makes no transport call" "$(wc -l <"$STUB_LOG" | tr -d ' ')" "0"
+
+# The migration case: the value is in .ak/transport, not in this shell.
+printf 'bogus\n' >"$tmp/repo/.ak/transport"
+rc=0
+run_ak ls >"$tmp/ls" 2>"$tmp/err" || rc=$?
+rc_is "ls survives a stale recorded transport" "$rc" 0
+like "the recorded bad driver is reported" "$(cat "$tmp/ls")" "bad-transport bogus"
+like "a crew row is flagged through the record" "$(grep '^badt ' "$tmp/ls")" "bad-transport:bogus"
+printf 'hc\n' >"$tmp/repo/.ak/transport"
+
+# A crew record that names a removed driver keeps its own row flagged even when
+# this shell's transport is fine.
+make_drv_crew() {
+    d="$tmp/repo/.ak/crew/$1"
+    mkdir -p "$d/inbox/handled"
+    cat >"$d/meta" <<EOF
+name=$1
+worktree=$tmp/repo/.ak/worktrees/$1
+target=$2
+state=$3
+started_at=2024-01-01T00:00:00Z
+agent=pi
+transport=$4
+EOF
+    : >"$d/log"
+}
+make_drv_crew stalecrew t5 done bogus
+run_ak ls >"$tmp/ls"
+like "a crew whose own driver is unknown is flagged" \
+    "$(grep '^stalecrew ' "$tmp/ls")" "bad-transport:bogus"
+unlike "a crew on a known driver is not flagged" \
+    "$(grep '^crewMute ' "$tmp/ls")" "bad-transport"
+
+rc=0
+run_ak read stalecrew >"$tmp/out" 2>"$tmp/err" || rc=$?
+rc_is "read survives a crew with an unknown transport" "$rc" 0
+like "read still shows the report section" "$(cat "$tmp/out")" "== report =="
+like "read says the live status is unknown" "$(cat "$tmp/out")" "unknown transport: bogus"
+
+echo "== prune degrades like an unprovable target, never dies =="
+make_drv_crew livebad t5 running bogus
+rc=0
+run_ak prune livebad >"$tmp/out" 2>"$tmp/err" || rc=$?
+rc_is "prune proceeds when the crew's driver is unknown" "$rc" 0
+like "prune does not claim a pane it could not close" "$(cat "$tmp/out")" \
+    "pruned livebad: record removed"
+is "prune is quiet about the unknown driver on stderr" "$(cat "$tmp/err")" ""
+[ -d "$tmp/repo/.ak/crew/livebad" ] && bad "the unknown-driver crew's record is gone" ||
+    ok "the unknown-driver crew's record is gone"
+
+make_drv_crew drybad t5 done bogus
+rc=0
+run_ak prune --dry-run drybad >"$tmp/out" 2>"$tmp/err" || rc=$?
+rc_is "--dry-run survives an unknown transport" "$rc" 0
+like "--dry-run says what it would do" "$(cat "$tmp/out")" "would prune drybad"
+[ -f "$tmp/repo/.ak/crew/drybad/meta" ] && ok "--dry-run keeps the record" ||
+    bad "--dry-run keeps the record"
+
 # --- 10. ak prune -----------------------------------------------------------
 echo "== ak prune =="
 

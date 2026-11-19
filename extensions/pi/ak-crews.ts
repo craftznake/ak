@@ -7,7 +7,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 // The footer already renders extension status text, but nothing showed which
 // crews exist while one was running. This extension reads meta, brief.md, log
 // and inbox/ and renders a compact footer segment plus a `/crews` overlay that
-// can focus a crew's rex block.
+// can point you at a crew's terminal.
 //
 // The overlay is a framed panel, one line per crew plus its wrapped objective;
 // the record behind the line (worktree, changes, newest log line, flags) is
@@ -26,9 +26,9 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 // Refresh discipline is load-bearing: crew-status.ts was deleted because it
 // polled crew state on a timer. This file refreshes only on session_start,
 // tool_result and agent_end, plus once when `/crews` opens. Nothing here
-// schedules a timer for crew state. Subprocesses (jj/git change summaries and
-// rex focus) run in the command handler and are cached for that one overlay
-// open, so render() only formats strings.
+// schedules a timer for crew state. Subprocesses (jj/git change summaries) run
+// in the command handler and are cached for that one overlay open, so render()
+// only formats strings.
 
 const STATE_RANK: Record<string, number> = { running: 0, "spawn-failed": 1, done: 2 };
 
@@ -308,33 +308,20 @@ async function changeSummary(pi: ExtensionAPI, worktree: string): Promise<string
     }
 }
 
-// Enter is read-only: focus the crew's rex block so the user lands in its pane.
-// No input, no injected message, no `ak send`.
-async function focusCrew(pi: ExtensionAPI, ctx: ExtensionContext, row: CrewRow, transport: string): Promise<void> {
+// Enter is read-only: it says where the crew lives and how to get there. `hc
+// attach` takes over the terminal it runs in, and pi owns this one, so the
+// extension prints the command instead of running it and wrecking the TUI. No
+// input, no injected message, no `ak send`.
+function focusCrew(ctx: ExtensionContext, row: CrewRow, transport: string): void {
     if (row.target === "") {
-        ctx.ui.notify(`Crew ${row.name} has no target in its meta; nothing to focus.`, "warning");
+        ctx.ui.notify(`Crew ${row.name} has no target in its meta; nothing to attach.`, "warning");
         return;
     }
-    if (transport !== "rex") {
-        ctx.ui.notify(`Crew ${row.name} targets ${row.target} on transport ${transport}; the jump needs rex.`, "warning");
+    if (transport !== "hc") {
+        ctx.ui.notify(`Crew ${row.name} targets ${row.target} on transport ${transport}; the jump needs hc.`, "warning");
         return;
     }
-    const match = /^session:(.+?)@block:(.+)$/.exec(row.target);
-    if (!match) {
-        ctx.ui.notify(`Crew ${row.name} has an unparsable target: ${row.target}`, "warning");
-        return;
-    }
-    const session = match[1]!;
-    const block = match[2]!;
-    try {
-        const result = await pi.exec("rex", ["focus", block, "-s", session], { timeout: 5000 });
-        if (result.code !== 0) {
-            const reason = result.stderr.trim().split("\n").pop() || `rex exited ${result.code}`;
-            ctx.ui.notify(`Could not focus ${row.name} (block ${block}): ${reason}`, "error");
-        }
-    } catch {
-        ctx.ui.notify(`Could not run rex to focus ${row.name} (block ${block}).`, "error");
-    }
+    ctx.ui.notify(`Crew ${row.name} is at ${row.target}; attach from a shell with: hc attach ${row.target}`, "info");
 }
 
 // ---------------------------------------------------------------------------
@@ -505,7 +492,7 @@ function renderPanel(rows: CrewRow[], width: number, theme: Theme, now: number, 
     });
 
     lines.push(frameLine(width, "─", "─", "└", "┘", "─"));
-    if (selected !== undefined) lines.push(theme.fg("dim", "up/down move · enter focus terminal · esc close"));
+    if (selected !== undefined) lines.push(theme.fg("dim", "up/down move · enter how to attach · esc close"));
     return lines.map((line) => truncateToWidth(line, width));
 }
 
@@ -720,7 +707,7 @@ export default function akCrews(pi: ExtensionAPI) {
                                 const row = view.rows[selected];
                                 if (!row) return;
                                 done();
-                                void focusCrew(pi, ctx, row, transport);
+                                focusCrew(ctx, row, transport);
                                 return;
                             } else if (keybindings.matches(data, "tui.select.cancel") || data === "q") {
                                 done();

@@ -72,6 +72,20 @@ ak_crew_name() {
 
 ak_valid_name() { case $1 in '' | *[!a-z0-9-]*) return 1 ;; esac; }
 # --- transport --------------------------------------------------------------
+# hc and none are the only drivers. Anything else is unknown - a driver removed
+# from ak, or a typo - and it can prove or type nothing. The verbs that push or
+# spawn refuse it and do nothing; the read-only verbs (ls, read, prune) stay
+# usable and surface it, so a stale .ak/transport or crew meta can be diagnosed
+# and cleaned up instead of deadlocking every command.
+ak_driver_known() {
+    case $1 in hc | none) return 0 ;; esac
+    return 1
+}
+# The driver this shell resolved (env, then the crew's meta, then .ak/transport).
+ak_require_driver() {
+    ak_driver_known "${AK_TRANSPORT:-hc}" && return 0
+    die "unknown AK_TRANSPORT: ${AK_TRANSPORT} (supported: hc, none)"
+}
 # The only place ak knows a terminal tool exists: one dependency, chosen by
 # AK_TRANSPORT; everything above this line is files and text. `state` proves the
 # target is a live agent BEFORE anything is typed - ak once typed a crew report
@@ -111,74 +125,6 @@ ak_transport() {
         [ -n "$addr" ] || { printf 'no terminal address in: %s\n' "$out" >&2; return 1; }
         hc label "$addr" "crew=$name" >/dev/null 2>&1 || true
         printf '%s\n' "$addr"
-        ;;
-    rex:*)
-        # -S selects the server: REX_SERVER in the environment is not a selector,
-        # and --autostart=false makes a stale endpoint fail loudly instead of
-        # starting an empty server at it.
-        r() {
-            if [ -n "${AK_REX_SERVER:-}" ]; then
-                command rex -S "$AK_REX_SERVER" --autostart=false "$@"
-            else
-                command rex "$@"
-            fi
-        }
-        # Rex resolves a block only inside the session it belongs to, so a target
-        # carries its session as session@block (see docs/ak.md). A bare target
-        # keeps the caller's own session.
-        rs() {
-            case $1 in *@*) r_sess=${1%%@*} r_tgt=${1#*@} ;; *) r_sess= r_tgt=$1 ;; esac
-        }
-        case "$verb" in
-        state)
-            rs "$1"
-            if [ -n "$r_sess" ]; then
-                out=$(r block call -b "$r_tgt" -s "$r_sess" program_status 2>/dev/null) || return 1
-            else
-                out=$(r block call -b "$r_tgt" program_status 2>/dev/null) || return 1
-            fi
-            st=$(printf '%s' "$out" | jq -r '(.records // [])[0] as $s
-                | if $s == null or ($s.app // "") == "" then "!"
-                  else [($s.app), ($s.state // "unknown")] | join(" ") end' 2>/dev/null) || st=
-            case $st in '' | '!'*) return 1 ;; esac
-            printf '%s\n' "$st"
-            ;;
-        send)
-            # rex send writes text without submitting; the key press is the turn.
-            rs "$1"
-            if [ -n "$r_sess" ]; then
-                printf '%s' "$2" | r send -b "$r_tgt" -s "$r_sess" >/dev/null 2>&1 || return 1
-                r send-key -b "$r_tgt" -s "$r_sess" enter >/dev/null 2>&1
-            else
-                printf '%s' "$2" | r send -b "$r_tgt" >/dev/null 2>&1 || return 1
-                r send-key -b "$r_tgt" enter >/dev/null 2>&1
-            fi
-            ;;
-        close)
-            rs "$1"
-            if [ -n "$r_sess" ]; then
-                r block close -s "$r_sess" "$r_tgt" >/dev/null 2>&1 || return 1
-            else
-                r block close "$r_tgt" >/dev/null 2>&1 || return 1
-            fi
-            ;;
-        spawn)
-            name=$1 cwd=$2
-            shift 2
-            session=${AK_REX_SESSION:-}
-            if [ -z "$session" ]; then
-                session=$(r new "ak-$name" --json 2>/dev/null | jq -r '.session_id // empty') || session=
-                [ -n "$session" ] || { printf 'could not create a session\n' >&2; return 1; }
-            fi
-            out=$(r window new -s "$session" "crew-$name" -c "$cwd" --json -- "$@" 2>&1) ||
-                { printf '%s\n' "$out" >&2; return 1; }
-            addr=$(printf '%s' "$out" | jq -r '(.block_ids // [])[0] // empty' 2>/dev/null) || addr=
-            [ -n "$addr" ] || { printf 'no block id in: %s\n' "$out" >&2; return 1; }
-            # Carry the session: the block is unaddressable without it.
-            printf '%s@%s\n' "$session" "$addr"
-            ;;
-        *) printf 'unknown transport verb: %s\n' "$verb" >&2; return 1 ;;
-        esac
         ;;
     none:state) printf 'no-transport\n' ;;
     none:send) return 1 ;;
@@ -247,6 +193,14 @@ cmd_primary() {
         target=$(ak_primary_target) || die "no primary bound; run: ak primary <target>"
         [ -n "$target" ] || die "no primary bound; run: ak primary <target>"
         printf '%s\n' "$target"
+        # A driver that does not exist cannot prove anything, and guessing that
+        # the binding is fine would be the silent-green failure ak exists to
+        # prevent. Say which value is wrong, after the target the user asked for.
+        if ! ak_driver_known "${AK_TRANSPORT:-hc}"; then
+            printf 'ak: error: unknown AK_TRANSPORT: %s (supported: hc, none)\n' \
+                "${AK_TRANSPORT:-hc}" >&2
+            exit 1
+        fi
         # The binding's only job is to make a report reachable, so say whether it
         # still is right now. Read-only: nothing here writes the record.
         state=$(ak_transport state "$target" 2>/dev/null) || state=
@@ -263,6 +217,7 @@ cmd_primary() {
     fi
     target=$1
     [ -n "$target" ] || die "empty primary target"
+    ak_require_driver
     for meta in "$root"/.ak/crew/*/meta; do
         [ -f "$meta" ] || continue
         if [ "$(ak_field "$meta" target)" = "$target" ]; then
@@ -289,6 +244,9 @@ cmd_spawn() {
     ak_valid_name "$name" || die "bad crew name: $name (a-z 0-9 - only)"
     [ -f "$brief" ] || die "brief not found: $brief"
     grep -qi 'acceptance' "$brief" || die "brief must state its acceptance criteria: $brief"
+    # Refused before the worktree and the record exist: a spawn that cannot
+    # wake its crew must not leave one behind to look healthy afterwards.
+    ak_require_driver
     root=$(ak_root)
     cdir="$root/.ak/crew/$name"
     if [ -e "$cdir" ]; then die "crew already exists: $name"; fi
@@ -383,6 +341,9 @@ cmd_send() {
     [ $# -ge 1 ] || die "usage: ak send <name> <text...>"
     name=$1
     shift
+    # Refused before the message is written: a durable record that no driver can
+    # deliver would only look like work in progress.
+    ak_require_driver
     if [ $# -gt 0 ]; then body=$*; else body=$(cat); fi
     [ -n "$body" ] || die "empty message"
     root=$(ak_root)
@@ -441,6 +402,8 @@ cmd_send() {
 }
 
 cmd_done() {
+    # Refused before report.md is written, for the same reason send is.
+    ak_require_driver
     name=$(ak_crew_name) || die "not a crew worktree (no .ak-crew); set AK_CREW"
     root=$(ak_root)
     cdir="$root/.ak/crew/$name"
@@ -490,7 +453,14 @@ cmd_ls() {
     --probe) probe=1 ;;
     *) die "usage: ak ls [--probe]" ;;
     esac
-    if [ -n "$probe" ]; then
+    # A driver that no longer exists is exactly the state `ak ls` exists to
+    # show, so report it and keep listing: the rows stay readable, and the flag
+    # below says which crews cannot be woken until it is fixed.
+    drv=${AK_TRANSPORT:-hc}
+    if ! ak_driver_known "$drv"; then
+        printf 'bad-transport %s cannot be used (supported: hc, none)\n' "$drv"
+    fi
+    if [ -n "$probe" ] && ak_driver_known "$drv"; then
         target=$(ak_primary_target || true)
         if [ -n "$target" ] && ! ak_transport state "$target" >/dev/null 2>&1; then
             printf 'primary-stale %s cannot be proven live (transport: %s)\n' \
@@ -528,7 +498,11 @@ cmd_ls() {
             fi
         fi
         flags=
-        if [ "$state" = spawn-failed ]; then flags="spawn-failed"; fi
+        # The crew's own recorded driver, else this shell's: a row that cannot be
+        # woken must say so instead of looking fine.
+        cdrv=$(ak_field "$cdir/meta" transport); cdrv=${cdrv:-$drv}
+        if ! ak_driver_known "$cdrv"; then flags="bad-transport:$cdrv"; fi
+        if [ "$state" = spawn-failed ]; then flags="${flags:+$flags }spawn-failed"; fi
         if [ "$undlv" -gt 0 ]; then flags="${flags:+$flags }undelivered"; fi
         if [ "$unc" -gt 0 ]; then flags="${flags:+$flags }unconfirmed"; fi
         if [ "$oldest" -gt 0 ] && [ "$secs" -ge "${AK_ACK_GRACE_SECS:-600}" ]; then
@@ -560,7 +534,14 @@ cmd_read() {
     if [ -z "$target" ]; then
         printf '(no target)\n'
     else
-        ak_transport state "$target" || printf '(unavailable)\n'
+        # The crew's own recorded driver, like its pane: when that driver is
+        # gone, say so here instead of refusing to show the report.
+        cdrv=$(ak_field "$cdir/meta" transport); cdrv=${cdrv:-${AK_TRANSPORT:-hc}}
+        if ak_driver_known "$cdrv"; then
+            ak_transport_of "$cdir" state "$target" || printf '(unavailable)\n'
+        else
+            printf '(unknown transport: %s; no live status)\n' "$cdrv"
+        fi
     fi
     printf '\n== log ==\n'
     tail -n 3 "$cdir/log" 2>/dev/null || printf '(no events)\n'
@@ -735,8 +716,8 @@ shift
 # A crew pushes with the transport its spawner used, not with whatever happens to
 # be in this shell: an agent's environment comes from the terminal server, so an
 # AK_TRANSPORT exported where `ak spawn` ran never arrives inside the crew. Left
-# unset, a Rex crew would probe with the hc transport, fail to see its own
-# primary, and report the wake undelivered.
+# unset, a crew would probe with the default driver, fail to see its own primary,
+# and report the wake undelivered.
 if [ -z "${AK_TRANSPORT:-}" ]; then
     _crew=$(ak_crew_name 2>/dev/null || true)
     if [ -n "$_crew" ]; then
